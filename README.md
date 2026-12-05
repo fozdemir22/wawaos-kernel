@@ -4,11 +4,13 @@ This is the Linux kernel source of **WawaOS**, an independent operating system
 for the Exynos Galaxy S8 (`dreamlte`, Exynos 8895). It is mainline Linux 7.3
 plus the patches in this repository. No Android, no Samsung kernel.
 
-WawaOS itself (the user interface) is released as a TWRP-flashable zip on XDA:
-[XDA THREAD LINK]. This repository is the kernel part, published under the
+WawaOS itself (the user interface) is released as a TWRP-flashable zip in
+this repository's [Releases](https://github.com/fozdemir22/wawaos-kernel/releases). XDA thread: coming soon.
+This repository is the kernel part, published under the
 GPL-2.0 like Linux itself.
 
 > Status: **beta / experimental.** Use at your own risk.
+> Going back to Android: see [BACK-TO-STOCK.md](BACK-TO-STOCK.md).
 
 ## What is in here
 
@@ -35,7 +37,7 @@ On Ubuntu 24.04 (also works in WSL on Windows):
 
 ```sh
 sudo apt install git clang lld llvm flex bison bc libelf-dev libssl-dev rsync python3
-git clone [THIS REPO URL] wawaos-kernel
+git clone https://github.com/fozdemir22/wawaos-kernel.git
 cd wawaos-kernel
 bash build-kernel.sh out
 ```
