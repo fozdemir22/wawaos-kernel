@@ -1,0 +1,684 @@
+diff --git a/drivers/phy/samsung/Makefile b/drivers/phy/samsung/Makefile
+index 342682638..4b017dbe7 100644
+--- a/drivers/phy/samsung/Makefile
++++ b/drivers/phy/samsung/Makefile
+@@ -6,6 +6,7 @@ obj-$(CONFIG_PHY_SAMSUNG_UFS)		+= phy-exynos-ufs.o
+ phy-exynos-ufs-y			+= phy-gs101-ufs.o
+ phy-exynos-ufs-y			+= phy-samsung-ufs.o
+ phy-exynos-ufs-y			+= phy-exynos7-ufs.o
++phy-exynos-ufs-y			+= phy-exynos8895-ufs.o
+ phy-exynos-ufs-y			+= phy-exynosautov9-ufs.o
+ phy-exynos-ufs-y			+= phy-exynosautov920-ufs.o
+ phy-exynos-ufs-y			+= phy-fsd-ufs.o
+diff --git a/drivers/phy/samsung/phy-exynos8895-ufs.c b/drivers/phy/samsung/phy-exynos8895-ufs.c
+new file mode 100644
+index 000000000..a6efd02d7
+--- /dev/null
++++ b/drivers/phy/samsung/phy-exynos8895-ufs.c
+@@ -0,0 +1,101 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * UFS PHY driver data for the Samsung Exynos 8895 (WawaOS).
++ *
++ * Values come from the "phy-init" and "calib-of-hs-rate-b" tables in
++ * Samsung's exynos8895.dtsi (vendor kernel). The vendor tables use byte
++ * offsets into the PMA block; mainline uses register indices (offset / 4),
++ * and lane 1 sits 0x140 bytes (0x50 registers) after lane 0.
++ */
++#include <linux/delay.h>
++#include <linux/iopoll.h>
++
++#include "phy-samsung-ufs.h"
++
++#define EXYNOS8895_EMBEDDED_COMBO_PHY_CTRL	0x724
++#define EXYNOS8895_EMBEDDED_COMBO_PHY_CTRL_MASK	0x1
++#define EXYNOS8895_EMBEDDED_COMBO_PHY_CTRL_EN	BIT(0)
++#define EXYNOS8895_TRSV_LANE_OFFSET		0x50
++/* vendor PHY_CDR_WAIT: TRSV byte 0x1fc, bit 0, lane 0 */
++#define EXYNOS8895_CDR_LOCK_REG			0x1fc
++#define EXYNOS8895_CDR_LOCK_BIT			BIT(0)
++
++#define TRSV(o, v)	PHY_TRSV_REG_CFG_OFFSET(o, v, PWR_MODE_ANY, \
++						EXYNOS8895_TRSV_LANE_OFFSET)
++#define TRSV_HS(o, v)	PHY_TRSV_REG_CFG_OFFSET(o, v, PWR_MODE_HS_ANY, \
++						EXYNOS8895_TRSV_LANE_OFFSET)
++
++/* phy-init, PMA part (byte offset in comments) */
++static const struct samsung_ufs_phy_cfg exynos8895_pre_init_cfg[] = {
++	PHY_COMN_REG_CFG(0x023, 0x80, PWR_MODE_ANY),	/* 0x08c */
++	PHY_COMN_REG_CFG(0x01d, 0x10, PWR_MODE_ANY),	/* 0x074 PWM clk = refclk */
++	TRSV(0x044, 0xb5),				/* 0x110 */
++	TRSV(0x04d, 0x43),				/* 0x134 */
++	TRSV(0x05b, 0x20),				/* 0x16c */
++	TRSV(0x05e, 0xc0),				/* 0x178 */
++	TRSV(0x038, 0x12),				/* 0x0e0 */
++	TRSV(0x059, 0x58),				/* 0x164 */
++	PHY_COMN_REG_CFG(0x023, 0xc0, PWR_MODE_ANY),	/* 0x08c */
++	PHY_COMN_REG_CFG(0x023, 0x00, PWR_MODE_ANY),	/* 0x08c */
++	END_UFS_PHY_CFG
++};
++
++/* calib-of-hs-rate-b, PMA part, HS-G3 2-lane values */
++static const struct samsung_ufs_phy_cfg exynos8895_pre_pwr_hs_cfg[] = {
++	TRSV_HS(0x032, 0xbc),				/* 0x0c8 */
++	TRSV_HS(0x03c, 0x7f),				/* 0x0f0 */
++	TRSV_HS(0x048, 0xc0),				/* 0x120 */
++	TRSV_HS(0x04a, 0x00),				/* 0x128 G3 amplitude */
++	TRSV_HS(0x04b, 0x00),				/* 0x12c */
++	TRSV_HS(0x04d, 0x63),				/* 0x134 G3 aux cap */
++	TRSV_HS(0x042, 0x5d),				/* 0x108 */
++	TRSV_HS(0x043, 0x90),				/* 0x10c */
++	END_UFS_PHY_CFG
++};
++
++static const struct samsung_ufs_phy_cfg exynos8895_post_pwr_hs_cfg[] = {
++	END_UFS_PHY_CFG
++};
++
++static const struct samsung_ufs_phy_cfg *exynos8895_ufs_phy_cfgs[CFG_TAG_MAX] = {
++	[CFG_PRE_INIT]		= exynos8895_pre_init_cfg,
++	[CFG_PRE_PWR_HS]	= exynos8895_pre_pwr_hs_cfg,
++	[CFG_POST_PWR_HS]	= exynos8895_post_pwr_hs_cfg,
++};
++
++/* vendor phy-init ends with COMMON_WAIT 200 us */
++static int exynos8895_ufs_phy_wait_for_cal(struct phy *phy, u8 lane)
++{
++	if (lane == 0)
++		udelay(200);
++	return 0;
++}
++
++static int exynos8895_ufs_phy_wait_for_cdr(struct phy *phy, u8 lane)
++{
++	struct samsung_ufs_phy *ufs_phy = get_samsung_ufs_phy(phy);
++	u32 val;
++	int err;
++
++	if (lane != 0)
++		return 0;
++
++	err = readl_poll_timeout(ufs_phy->reg_pma + EXYNOS8895_CDR_LOCK_REG,
++				 val, (val & EXYNOS8895_CDR_LOCK_BIT), 10, 100000);
++	if (err)
++		dev_err(ufs_phy->dev, "timeout waiting for cdr lock\n");
++	return err;
++}
++
++const struct samsung_ufs_phy_drvdata exynos8895_ufs_phy = {
++	.cfgs = exynos8895_ufs_phy_cfgs,
++	.isol = {
++		.offset = EXYNOS8895_EMBEDDED_COMBO_PHY_CTRL,
++		.mask = EXYNOS8895_EMBEDDED_COMBO_PHY_CTRL_MASK,
++		.en = EXYNOS8895_EMBEDDED_COMBO_PHY_CTRL_EN,
++	},
++	.clk_list = NULL,
++	.num_clks = 0,
++	.wait_for_cal = exynos8895_ufs_phy_wait_for_cal,
++	.wait_for_cdr = exynos8895_ufs_phy_wait_for_cdr,
++};
+diff --git a/drivers/phy/samsung/phy-samsung-ufs.c b/drivers/phy/samsung/phy-samsung-ufs.c
+index ee665f26c..bda597014 100644
+--- a/drivers/phy/samsung/phy-samsung-ufs.c
++++ b/drivers/phy/samsung/phy-samsung-ufs.c
+@@ -360,6 +360,9 @@ static const struct of_device_id samsung_ufs_phy_match[] = {
+ 	}, {
+ 		.compatible = "samsung,exynos7-ufs-phy",
+ 		.data = &exynos7_ufs_phy,
++	}, {
++		.compatible = "samsung,exynos8895-ufs-phy",
++		.data = &exynos8895_ufs_phy,
+ 	}, {
+ 		.compatible = "samsung,exynosautov9-ufs-phy",
+ 		.data = &exynosautov9_ufs_phy,
+diff --git a/drivers/phy/samsung/phy-samsung-ufs.h b/drivers/phy/samsung/phy-samsung-ufs.h
+index f2c2e744e..89465f5b4 100644
+--- a/drivers/phy/samsung/phy-samsung-ufs.h
++++ b/drivers/phy/samsung/phy-samsung-ufs.h
+@@ -155,6 +155,7 @@ void samsung_ufs_phy_config(struct samsung_ufs_phy *phy,
+ 			    const struct samsung_ufs_phy_cfg *cfg, u8 lane);
+ 
+ extern const struct samsung_ufs_phy_drvdata exynos7_ufs_phy;
++extern const struct samsung_ufs_phy_drvdata exynos8895_ufs_phy;
+ extern const struct samsung_ufs_phy_drvdata exynosautov9_ufs_phy;
+ extern const struct samsung_ufs_phy_drvdata exynosautov920_ufs_phy;
+ extern const struct samsung_ufs_phy_drvdata fsd_ufs_phy;
+diff --git a/drivers/ufs/core/ufshcd.c b/drivers/ufs/core/ufshcd.c
+index ca8329052..472234c4d 100644
+--- a/drivers/ufs/core/ufshcd.c
++++ b/drivers/ufs/core/ufshcd.c
+@@ -2623,6 +2623,12 @@ ufshcd_wait_for_uic_cmd(struct ufs_hba *hba, struct uic_command *uic_cmd)
+ 	if (wait_for_completion_timeout(&uic_cmd->done,
+ 					msecs_to_jiffies(uic_cmd_timeout))) {
+ 		ret = uic_cmd->argument2 & MASK_UIC_COMMAND_RESULT;
++		if (hba->vops && hba->vops->uic_cmd_result) {
++			int r = hba->vops->uic_cmd_result(hba, uic_cmd, false);
++
++			if (r >= 0)
++				ret = r;
++		}
+ 	} else {
+ 		ret = -ETIMEDOUT;
+ 		dev_err(hba->dev,
+@@ -4534,6 +4540,12 @@ static int ufshcd_uic_pwr_ctrl(struct ufs_hba *hba, struct uic_command *cmd)
+ 
+ check_upmcrs:
+ 	status = ufshcd_get_upmcrs(hba);
++	if (hba->vops && hba->vops->uic_cmd_result) {
++		int r = hba->vops->uic_cmd_result(hba, cmd, true);
++
++		if (r >= 0)
++			status = r;
++	}
+ 	if (status != PWR_LOCAL) {
+ 		dev_err(hba->dev,
+ 			"pwr ctrl cmd 0x%x with (MIBattribute 0x%x, mode 0x%x) failed, host upmcrs:0x%x\n",
+@@ -10865,6 +10877,17 @@ static void ufshcd_wl_shutdown(struct scsi_device *sdev)
+ {
+ 	struct ufs_hba *hba = shost_priv(sdev->host);
+ 
++	/*
++	 * WawaOS: the Exynos 8895 port has no hibern8/link-off support yet and
++	 * powering the device down here hung the phone. Leave the device on
++	 * (the bootloader resets and re-initialises it); the disks' caches
++	 * were already flushed by sd_shutdown().
++	 */
++	if (hba->wawa_skip_shutdown) {
++		dev_info(hba->dev, "wawa: leaving UFS powered for shutdown\n");
++		return;
++	}
++
+ 	down(&hba->host_sem);
+ 	hba->shutting_down = true;
+ 	up(&hba->host_sem);
+diff --git a/drivers/ufs/host/ufs-exynos.c b/drivers/ufs/host/ufs-exynos.c
+index b2f65c465..33d872af2 100644
+--- a/drivers/ufs/host/ufs-exynos.c
++++ b/drivers/ufs/host/ufs-exynos.c
+@@ -19,6 +19,7 @@
+ #include <linux/mfd/syscon.h>
+ #include <linux/phy/phy.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
+ #include <linux/regmap.h>
+ 
+ #include <ufs/ufshcd.h>
+@@ -28,6 +29,20 @@
+ 
+ #include "ufs-exynos.h"
+ 
++/*
++ * WawaOS (Exynos 8895): the driver does not touch the hardware at boot.
++ * Userspace starts it later by writing 1 to
++ * /sys/module/ufs_exynos/parameters/exynos8895_start and asking the
++ * platform bus to probe 11120000.ufs again. Every step is logged so a
++ * hang can be located from the screen.
++ */
++static bool e8895_start;
++module_param_named(exynos8895_start, e8895_start, bool, 0644);
++#define E8895_STEP(ufs, fmt, ...) do { \
++	if ((ufs)->opts & EXYNOS_UFS_OPT_EXYNOS8895) \
++		dev_info((ufs)->hba->dev, "e8895 step: " fmt "\n", ##__VA_ARGS__); \
++} while (0)
++
+ #define DATA_UNIT_SIZE		4096
+ 
+ /*
+@@ -848,6 +863,22 @@ static void exynos_ufs_config_smu(struct exynos_ufs *ufs)
+ 	if (ufs->opts & EXYNOS_UFS_OPT_UFSPR_SECURE)
+ 		return;
+ 
++	if (ufs->opts & EXYNOS_UFS_OPT_EXYNOS8895) {
++		struct arm_smccc_res res;
++
++		/*
++		 * The UFS protector is secure-only on 8895 (touching it from
++		 * Linux froze the phone). Vendor kernel: SMC FMP_SECURITY with
++		 * descriptor type 0 (plain PRDT), then SMU init.
++		 */
++		E8895_STEP(ufs, "smc fmp security");
++		arm_smccc_smc(0xC2001810, 0, 0, 0, 0, 0, 0, 0, &res);
++		E8895_STEP(ufs, "smc fmp security -> %ld", (long)res.a0);
++		arm_smccc_smc(0xC2001830, 0, 0, 0, 0, 0, 0, 0, &res);
++		E8895_STEP(ufs, "smc smu init -> %ld", (long)res.a0);
++		return;
++	}
++
+ 	exynos_ufs_disable_auto_ctrl_hcc_save(ufs, &val);
+ 
+ 	/* make encryption disabled by default */
+@@ -927,7 +958,8 @@ static int exynos_ufs_pre_pwr_mode(struct ufs_hba *hba,
+ 		ufs->drv_data->pre_pwr_change(ufs, dev_req_params);
+ 
+ 	if (ufshcd_is_hs_mode(dev_req_params)) {
+-		exynos_ufs_config_sync_pattern_mask(ufs, dev_req_params);
++		if (!(ufs->opts & EXYNOS_UFS_OPT_EXYNOS8895))
++			exynos_ufs_config_sync_pattern_mask(ufs, dev_req_params);
+ 
+ 		switch (dev_req_params->hs_rate) {
+ 		case PA_HS_MODE_A:
+@@ -1075,8 +1107,9 @@ static void exynos_ufs_config_unipro(struct exynos_ufs *ufs)
+ 		ufshcd_dme_set(hba, UIC_ARG_MIB(attr->pa_dbg_clk_period_off),
+ 			       DIV_ROUND_UP(NSEC_PER_SEC, ufs->mclk_rate));
+ 
+-	ufshcd_dme_set(hba, UIC_ARG_MIB(PA_TXTRAILINGCLOCKS),
+-			ufs->drv_data->uic_attr->tx_trailingclks);
++	if (attr->tx_trailingclks)
++		ufshcd_dme_set(hba, UIC_ARG_MIB(PA_TXTRAILINGCLOCKS),
++				attr->tx_trailingclks);
+ 
+ 	if (attr->pa_dbg_opt_suite1_off)
+ 		ufshcd_dme_set(hba, UIC_ARG_MIB(attr->pa_dbg_opt_suite1_off),
+@@ -1149,6 +1182,7 @@ static int exynos_ufs_pre_link(struct ufs_hba *hba)
+ 
+ 	/* m-phy */
+ 	exynos_ufs_phy_init(ufs);
++	E8895_STEP(ufs, "phy pma table done");
+ 	if (!(ufs->opts & EXYNOS_UFS_OPT_SKIP_CONFIG_PHY_ATTR)) {
+ 		exynos_ufs_config_phy_time_attr(ufs);
+ 		exynos_ufs_config_phy_cap_attr(ufs);
+@@ -1282,6 +1316,9 @@ static int exynos_ufs_parse_dt(struct device *dev, struct exynos_ufs *ufs)
+ 	ufs->pclk_avail_min = PCLK_AVAIL_MIN;
+ 	ufs->pclk_avail_max = PCLK_AVAIL_MAX;
+ 
++	if (ufs->drv_data->opts & EXYNOS_UFS_OPT_EXYNOS8895)
++		goto out;
++
+ 	attr->rx_adv_fine_gran_sup_en = RX_ADV_FINE_GRAN_SUP_EN;
+ 	attr->rx_adv_fine_gran_step = RX_ADV_FINE_GRAN_STEP_VAL;
+ 	attr->rx_adv_min_actv_time_cap = RX_ADV_MIN_ACTV_TIME_CAP;
+@@ -1576,6 +1613,7 @@ static int exynos_ufs_init(struct ufs_hba *hba)
+ 	}
+ 
+ 	exynos_ufs_priv_init(hba, ufs);
++	E8895_STEP(ufs, "init: registers mapped, phy found");
+ 
+ 	exynos_ufs_fmp_init(hba, ufs);
+ 
+@@ -1590,9 +1628,12 @@ static int exynos_ufs_init(struct ufs_hba *hba)
+ 	ret = exynos_ufs_get_clk_info(ufs);
+ 	if (ret)
+ 		goto out;
++	E8895_STEP(ufs, "init: mclk %lu pclk %u div %u", ufs->mclk_rate,
++		   ufs->pclk_rate, ufs->pclk_div);
+ 	exynos_ufs_specify_phy_time_attr(ufs);
+ 
+ 	exynos_ufs_config_smu(ufs);
++	E8895_STEP(ufs, "init: done");
+ 
+ 	hba->host->dma_alignment = DATA_UNIT_SIZE - 1;
+ 	return 0;
+@@ -1720,12 +1761,16 @@ static int exynos_ufs_hce_enable_notify(struct ufs_hba *hba,
+ 				return ret;
+ 		}
+ 
++		E8895_STEP(ufs, "host reset");
+ 		ret = exynos_ufs_host_reset(hba);
++		E8895_STEP(ufs, "host reset -> %d", ret);
+ 		if (ret)
+ 			return ret;
+ 		exynos_ufs_dev_hw_reset(hba);
++		E8895_STEP(ufs, "device reset done");
+ 		break;
+ 	case POST_CHANGE:
++		E8895_STEP(ufs, "host controller enabled");
+ 		exynos_ufs_calc_pwm_clk_div(ufs);
+ 		if (!(ufs->opts & EXYNOS_UFS_OPT_BROKEN_AUTO_CLK_CTRL))
+ 			exynos_ufs_enable_auto_ctrl_hcc(ufs);
+@@ -1747,8 +1792,12 @@ static int exynos_ufs_link_startup_notify(struct ufs_hba *hba,
+ 	switch (status) {
+ 	case PRE_CHANGE:
+ 		ret = exynos_ufs_pre_link(hba);
++		E8895_STEP((struct exynos_ufs *)ufshcd_get_variant(hba),
++			   "link startup begins");
+ 		break;
+ 	case POST_CHANGE:
++		E8895_STEP((struct exynos_ufs *)ufshcd_get_variant(hba),
++			   "link is up");
+ 		ret = exynos_ufs_post_link(hba);
+ 		break;
+ 	}
+@@ -2101,6 +2150,241 @@ static int gs101_ufs_pre_pwr_change(struct exynos_ufs *ufs,
+ 	return 0;
+ }
+ 
++/*
++ * WawaOS: Exynos 8895 (Galaxy S8). UniPro/PCS settings from the "phy-init",
++ * "post-phy-init" and "calib-of-hs-rate-b" tables in Samsung's
++ * exynos8895.dtsi; the PMA (analog PHY) part lives in phy-exynos8895-ufs.c.
++ */
++#define E8895_HCI_UFS_ACG_DISABLE	0xFC
++#define E8895_HCI_MPHY_REFCLK_SEL	0x108
++#define E8895_MPHY_REFCLK_SEL		BIT(0)
++#define E8895_BURST_LEN(x)		((x) << 27 | (x))
++#define E8895_WLU_EN			BIT(31)
++#define E8895_RX_LANE_0			4
++#define E8895_PCS_OV_TM			0x200	/* bit 6: override on */
++#define E8895_RX_MIN_ACTV_TIME_CAP	3
++
++#define E8895_UNIPRO_LINKSTARTUP_CNF_RESULT	0x7854
++#define E8895_UNIPRO_HIBERN8_ENTER_CNF_RESULT	0x7864
++#define E8895_UNIPRO_HIBERN8_ENTER_IND_RESULT	0x7868
++#define E8895_UNIPRO_HIBERN8_EXIT_CNF_RESULT	0x7874
++#define E8895_UNIPRO_HIBERN8_EXIT_IND_RESULT	0x7878
++#define E8895_UNIPRO_PWR_IND_RESULT		0x78EC
++
++enum { E_MIB, E_RX, E_TX, E_RX_PCLK, E_TX_PCLK, E_MCLK };
++
++struct e8895_cfg {
++	u16 addr;
++	u32 val;
++	u8 type;
++};
++
++static const struct e8895_cfg e8895_phy_init[] = {
++	{ 0x9514, 0,          E_MCLK },		/* UniPro clock period */
++	{ E8895_PCS_OV_TM, 0x40, E_MIB },	/* OV_TM on */
++	{ 0x12,   0,          E_RX_PCLK },	/* PCS RX clock period */
++	{ 0xAA,   0,          E_TX_PCLK },	/* PCS TX clock period */
++	{ 0x5C,   0x38,       E_RX },
++	{ 0x0F,   0x00,       E_RX },
++	{ 0x65,   0x01,       E_RX },
++	{ 0x69,   0x01,       E_RX },
++	{ 0x21,   0x00,       E_RX },
++	{ 0x22,   0x00,       E_RX },
++	{ 0x84,   0x01,       E_RX },
++	{ 0x04,   0x01,       E_TX },
++	{ E8895_PCS_OV_TM, 0x00, E_MIB },	/* OV_TM off */
++	{ 0x9536, 0x4E20,     E_MIB },
++	{ 0x9564, 0x2e820183, E_MIB },		/* DBG_PA_OPTION_SUITE */
++	{ 0x155E, 0x0,        E_MIB },		/* LCC disable */
++	{ 0x3000, 0x0,        E_MIB },		/* N_DeviceID */
++	{ 0x3001, 0x1,        E_MIB },		/* N_DeviceID_valid */
++	{ 0x4021, 0x1,        E_MIB },		/* T_PeerDeviceID */
++	{ 0x4020, 0x1,        E_MIB },		/* T_ConnectionState */
++	{ 0 }
++};
++
++static const struct e8895_cfg e8895_post_phy_init[] = {
++	{ 0x9529, 0x1,        E_MIB },		/* UniPro debug mode on */
++	{ 0x15A4, 0xFA,       E_MIB },		/* PA_SaveConfigTime */
++	{ 0x9529, 0x0,        E_MIB },		/* UniPro debug mode off */
++	{ E8895_PCS_OV_TM, 0x40, E_MIB },
++	{ 0x35,   0x05,       E_RX },
++	{ 0x73,   0x01,       E_RX },
++	{ 0x41,   0x02,       E_RX },
++	{ 0x42,   0xAC,       E_RX },
++	{ E8895_PCS_OV_TM, 0x00, E_MIB },
++	{ 0 }
++};
++
++static void e8895_apply(struct exynos_ufs *ufs, const struct e8895_cfg *cfg)
++{
++	struct ufs_hba *hba = ufs->hba;
++	u32 mclk_period = NSEC_PER_SEC / ufs->mclk_rate;
++	u32 pclk_period = NSEC_PER_SEC / ufs->pclk_rate;
++	int i;
++
++	for (; cfg->addr; cfg++) {
++		switch (cfg->type) {
++		case E_MIB:
++			ufshcd_dme_set(hba, UIC_ARG_MIB(cfg->addr), cfg->val);
++			break;
++		case E_MCLK:
++			ufshcd_dme_set(hba, UIC_ARG_MIB(cfg->addr), mclk_period);
++			break;
++		case E_RX:
++		case E_RX_PCLK:
++			for (i = 0; i < ufs->avail_ln_rx; i++)
++				ufshcd_dme_set(hba,
++					UIC_ARG_MIB_SEL(cfg->addr, E8895_RX_LANE_0 + i),
++					cfg->type == E_RX ? cfg->val : pclk_period);
++			break;
++		case E_TX:
++		case E_TX_PCLK:
++			for (i = 0; i < ufs->avail_ln_tx; i++)
++				ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(cfg->addr, i),
++					cfg->type == E_TX ? cfg->val : pclk_period);
++			break;
++		}
++	}
++}
++
++static int exynos8895_ufs_drv_init(struct exynos_ufs *ufs)
++{
++	struct ufs_hba *hba = ufs->hba;
++
++	/* vendor pclk-freq-avail-range = <70000000 166000000> */
++	ufs->pclk_avail_max = 166000000;
++
++	/*
++	 * No hibern8/clock-gating support yet (vendor needs extra PHY tables
++	 * around clock off/on): keep the link active at runtime.
++	 */
++	hba->rpm_lvl = UFS_PM_LVL_0;
++	hba->spm_lvl = UFS_PM_LVL_0;
++	pm_runtime_forbid(hba->dev);
++	hba->wawa_skip_shutdown = true;
++	return 0;
++}
++
++static int exynos8895_ufs_post_hce_enable(struct exynos_ufs *ufs)
++{
++	u32 reg;
++
++	/* HW auto clock gating off, IOP ACG controlled by UFS_ACG_DISABLE */
++	reg = hci_readl(ufs, E8895_HCI_UFS_ACG_DISABLE);
++	hci_writel(ufs, reg | BIT(0), E8895_HCI_UFS_ACG_DISABLE);
++	reg = hci_readl(ufs, HCI_IOP_ACG_DISABLE);
++	hci_writel(ufs, reg & ~HCI_IOP_ACG_DISABLE_EN, HCI_IOP_ACG_DISABLE);
++	return 0;
++}
++
++static int exynos8895_ufs_pre_link(struct exynos_ufs *ufs)
++{
++	struct ufs_hba *hba = ufs->hba;
++	u32 reg;
++
++	/* M-PHY reference clock: alternative path, as the vendor driver does */
++	reg = hci_readl(ufs, E8895_HCI_MPHY_REFCLK_SEL);
++	hci_writel(ufs, reg | E8895_MPHY_REFCLK_SEL, E8895_HCI_MPHY_REFCLK_SEL);
++
++	if (ufs->avail_ln_rx == 0 || ufs->avail_ln_tx == 0) {
++		ufshcd_dme_get(hba, UIC_ARG_MIB(PA_AVAILRXDATALANES),
++			       &ufs->avail_ln_rx);
++		ufshcd_dme_get(hba, UIC_ARG_MIB(PA_AVAILTXDATALANES),
++			       &ufs->avail_ln_tx);
++	}
++	dev_info(hba->dev, "exynos8895: %d rx / %d tx lanes, mclk %lu pclk %u\n",
++		 ufs->avail_ln_rx, ufs->avail_ln_tx, ufs->mclk_rate,
++		 ufs->pclk_rate);
++
++	E8895_STEP(ufs, "unipro/pcs table");
++	e8895_apply(ufs, e8895_phy_init);
++	E8895_STEP(ufs, "phy pma table next");
++	return 0;
++}
++
++static int exynos8895_ufs_post_link(struct exynos_ufs *ufs)
++{
++	struct ufs_hba *hba = ufs->hba;
++	u32 peer_tactivate = 0, max_h8 = 0, reg;
++
++	/* interrupt aggregation tick = 1 us */
++	reg = hci_readl(ufs, HCI_V2P1_CTRL);
++	hci_writel(ufs, reg | IA_TICK_SEL, HCI_V2P1_CTRL);
++	hci_writel(ufs, (ufs->mclk_rate / 1000000) & CNT_VAL_1US_MASK,
++		   HCI_1US_TO_CNT_VAL);
++	hci_writel(ufs, E8895_WLU_EN | E8895_BURST_LEN(3),
++		   HCI_AXIDMA_RWDATA_BURST_LEN);
++
++	/* hibern8 values from capability exchange (vendor, no granularity set) */
++	ufshcd_dme_get(hba, UIC_ARG_MIB(PA_TACTIVATE), &peer_tactivate);
++	ufshcd_dme_get(hba, UIC_ARG_MIB(PA_HIBERN8TIME), &max_h8);
++	if (E8895_RX_MIN_ACTV_TIME_CAP <= peer_tactivate)
++		ufshcd_dme_peer_set(hba, UIC_ARG_MIB(PA_TACTIVATE),
++				    peer_tactivate + 1);
++	ufshcd_dme_set(hba, UIC_ARG_MIB(PA_HIBERN8TIME), max_h8 + 1);
++
++	e8895_apply(ufs, e8895_post_phy_init);
++	return 0;
++}
++
++static int exynos8895_ufs_pre_pwr_change(struct exynos_ufs *ufs,
++					 struct ufs_pa_layer_attr *pwr)
++{
++	struct ufs_hba *hba = ufs->hba;
++	u32 term = ufshcd_is_hs_mode(pwr) ? 1 : 0;
++
++	E8895_STEP(ufs, "power mode change: gear %u lanes %u", pwr->gear_rx,
++		   pwr->lane_rx);
++	ufshcd_dme_set(hba, UIC_ARG_MIB(PA_TXTERMINATION), term);
++	ufshcd_dme_set(hba, UIC_ARG_MIB(PA_RXTERMINATION), term);
++	ufshcd_dme_set(hba, UIC_ARG_MIB(PA_PWRMODEUSERDATA0), 12000);
++	ufshcd_dme_set(hba, UIC_ARG_MIB(PA_PWRMODEUSERDATA1), 32000);
++	ufshcd_dme_set(hba, UIC_ARG_MIB(PA_PWRMODEUSERDATA2), 16000);
++
++	unipro_writel(ufs, 8064, UNIPRO_DME_POWERMODE_REQ_LOCALL2TIMER0);
++	unipro_writel(ufs, 28224, UNIPRO_DME_POWERMODE_REQ_LOCALL2TIMER1);
++	unipro_writel(ufs, 20160, UNIPRO_DME_POWERMODE_REQ_LOCALL2TIMER2);
++	unipro_writel(ufs, 12000, UNIPRO_DME_POWERMODE_REQ_REMOTEL2TIMER0);
++	unipro_writel(ufs, 32000, UNIPRO_DME_POWERMODE_REQ_REMOTEL2TIMER1);
++	unipro_writel(ufs, 16000, UNIPRO_DME_POWERMODE_REQ_REMOTEL2TIMER2);
++	return 0;
++}
++
++static int exynos_ufs_uic_cmd_result(struct ufs_hba *hba,
++				     const struct uic_command *cmd, bool ind)
++{
++	struct exynos_ufs *ufs = ufshcd_get_variant(hba);
++	u32 off;
++
++	if (!ufs || !(ufs->opts & EXYNOS_UFS_OPT_EXYNOS8895))
++		return -ENOENT;
++
++	switch (cmd->command) {
++	case UIC_CMD_DME_LINK_STARTUP:
++		if (ind)
++			return -ENOENT;
++		off = E8895_UNIPRO_LINKSTARTUP_CNF_RESULT;
++		break;
++	case UIC_CMD_DME_HIBER_ENTER:
++		off = ind ? E8895_UNIPRO_HIBERN8_ENTER_IND_RESULT :
++			    E8895_UNIPRO_HIBERN8_ENTER_CNF_RESULT;
++		break;
++	case UIC_CMD_DME_HIBER_EXIT:
++		off = ind ? E8895_UNIPRO_HIBERN8_EXIT_IND_RESULT :
++			    E8895_UNIPRO_HIBERN8_EXIT_CNF_RESULT;
++		break;
++	case UIC_CMD_DME_SET:
++		if (!ind || cmd->argument1 != UIC_ARG_MIB(PA_PWRMODE))
++			return -ENOENT;
++		off = E8895_UNIPRO_PWR_IND_RESULT;
++		break;
++	default:
++		return -ENOENT;
++	}
++	return unipro_readl(ufs, off) & 0xff;
++}
++
+ static const struct ufs_hba_variant_ops ufs_hba_exynos_ops = {
+ 	.name				= "exynos_ufs",
+ 	.init				= exynos_ufs_init,
+@@ -2116,6 +2400,7 @@ static const struct ufs_hba_variant_ops ufs_hba_exynos_ops = {
+ 	.suspend			= exynos_ufs_suspend,
+ 	.resume				= exynos_ufs_resume,
+ 	.fill_crypto_prdt		= exynos_ufs_fmp_fill_prdt,
++	.uic_cmd_result			= exynos_ufs_uic_cmd_result,
+ };
+ 
+ static struct ufs_hba_variant_ops ufs_hba_exynosauto_vh_ops = {
+@@ -2135,6 +2420,14 @@ static int exynos_ufs_probe(struct platform_device *pdev)
+ 	if (drv_data && drv_data->vops)
+ 		vops = drv_data->vops;
+ 
++	if (drv_data && (drv_data->opts & EXYNOS_UFS_OPT_EXYNOS8895)) {
++		if (!e8895_start) {
++			dev_info(dev, "e8895: waiting for WawaOS to start internal storage\n");
++			return -ENODEV;
++		}
++		dev_info(dev, "e8895 step: probe\n");
++	}
++
+ 	err = ufshcd_pltfrm_init(pdev, vops);
+ 	if (err)
+ 		dev_err(dev, "ufshcd_pltfrm_init() failed %d\n", err);
+@@ -2309,11 +2602,38 @@ static const struct exynos_ufs_drv_data exynosautov920_ufs_drvs = {
+ 	.pre_pwr_change         = exynosautov920_ufs_pre_pwr_change,
+ };
+ 
++static struct exynos_ufs_uic_attr exynos8895_uic_attr = {
++	/* everything is written from the vendor tables in the hooks */
++	.tx_trailingclks		= 0,
++};
++
++static const struct exynos_ufs_drv_data exynos8895_ufs_drvs = {
++	.uic_attr		= &exynos8895_uic_attr,
++	.quirks			= UFSHCD_QUIRK_PRDT_BYTE_GRAN |
++				  UFSHCI_QUIRK_BROKEN_REQ_LIST_CLR |
++				  UFSHCD_QUIRK_BROKEN_INTR_AGGR |
++				  UFSHCI_QUIRK_SKIP_RESET_INTR_AGGR |
++				  UFSHCD_QUIRK_BROKEN_OCS_FATAL_ERROR |
++				  UFSHCD_QUIRK_BROKEN_AUTO_HIBERN8 |
++				  UFSHCD_QUIRK_SKIP_DEF_UNIPRO_TIMEOUT_SETTING,
++	.opts			= EXYNOS_UFS_OPT_HAS_APB_CLK_CTRL |
++				  EXYNOS_UFS_OPT_BROKEN_AUTO_CLK_CTRL |
++				  EXYNOS_UFS_OPT_SKIP_CONFIG_PHY_ATTR |
++				  EXYNOS_UFS_OPT_EXYNOS8895,
++	.drv_init		= exynos8895_ufs_drv_init,
++	.post_hce_enable	= exynos8895_ufs_post_hce_enable,
++	.pre_link		= exynos8895_ufs_pre_link,
++	.post_link		= exynos8895_ufs_post_link,
++	.pre_pwr_change		= exynos8895_ufs_pre_pwr_change,
++};
++
+ static const struct of_device_id exynos_ufs_of_match[] = {
+ 	{ .compatible = "google,gs101-ufs",
+ 	  .data	      = &gs101_ufs_drvs },
+ 	{ .compatible = "samsung,exynos7-ufs",
+ 	  .data	      = &exynos_ufs_drvs },
++	{ .compatible = "samsung,exynos8895-ufs",
++	  .data	      = &exynos8895_ufs_drvs },
+ 	{ .compatible = "samsung,exynosautov9-ufs",
+ 	  .data	      = &exynosauto_ufs_drvs },
+ 	{ .compatible = "samsung,exynosautov9-ufs-vh",
+diff --git a/drivers/ufs/host/ufs-exynos.h b/drivers/ufs/host/ufs-exynos.h
+index abe7e4727..54aebf905 100644
+--- a/drivers/ufs/host/ufs-exynos.h
++++ b/drivers/ufs/host/ufs-exynos.h
+@@ -245,6 +245,8 @@ struct exynos_ufs {
+ #define EXYNOS_UFS_OPT_SKIP_CONFIG_PHY_ATTR	BIT(5)
+ #define EXYNOS_UFS_OPT_UFSPR_SECURE		BIT(6)
+ #define EXYNOS_UFS_OPT_TIMER_TICK_SELECT	BIT(7)
++/* WawaOS: Exynos 8895 style (vendor tables, H8 caps from the peer, direct UIC results) */
++#define EXYNOS_UFS_OPT_EXYNOS8895		BIT(8)
+ };
+ 
+ #define for_each_ufs_rx_lane(ufs, i) \
+diff --git a/include/ufs/ufshcd.h b/include/ufs/ufshcd.h
+index dfd302f2d..7899e75ba 100644
+--- a/include/ufs/ufshcd.h
++++ b/include/ufs/ufshcd.h
+@@ -452,6 +452,13 @@ struct ufs_hba_variant_ops {
+ 					enum ufs_notify_change_status);
+ 	int     (*resume)(struct ufs_hba *, enum ufs_pm_op);
+ 	void	(*dbg_register_dump)(struct ufs_hba *hba);
++	/*
++	 * WawaOS: some Exynos hosts (8895) report link startup, hibern8 and
++	 * power mode results in UniPro registers instead of UICCMDARG2/HCS.
++	 * Return the result, or a negative value to use the standard one.
++	 */
++	int	(*uic_cmd_result)(struct ufs_hba *hba,
++				  const struct uic_command *cmd, bool ind);
+ 	int	(*phy_initialization)(struct ufs_hba *);
+ 	int	(*device_reset)(struct ufs_hba *hba);
+ 	void	(*config_scaling_param)(struct ufs_hba *hba,
+@@ -1098,6 +1105,8 @@ enum ufshcd_mcq_opr {
+  * @tx_eq_params: TX Equalization settings
+  */
+ struct ufs_hba {
++	/* WawaOS: skip the device power-down in ufshcd_wl_shutdown() */
++	bool wawa_skip_shutdown;
+ 	void __iomem *mmio_base;
+ 
+ 	/* Virtual memory reference */

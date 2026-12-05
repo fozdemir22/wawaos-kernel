@@ -1,0 +1,77 @@
+diff --git a/drivers/input/touchscreen/s6sy761.c b/drivers/input/touchscreen/s6sy761.c
+index 899c179fb..69c97d5ee 100644
+--- a/drivers/input/touchscreen/s6sy761.c
++++ b/drivers/input/touchscreen/s6sy761.c
+@@ -17,6 +17,7 @@
+ 
+ /* commands */
+ #define S6SY761_SENSE_ON		0x10
++#define S6SY761_SW_RESET		0x12 /* from Samsung's sec_ts driver */
+ #define S6SY761_SENSE_OFF		0x11
+ #define S6SY761_TOUCH_FUNCTION		0x30 /* R/W for get/set */
+ #define S6SY761_FIRMWARE_INTEGRITY	0x21
+@@ -301,20 +302,51 @@ static int s6sy761_power_on(struct s6sy761_data *sdata)
+ 
+ 	msleep(140);
+ 
+-	/* double check whether the touch is functional */
+-	ret = i2c_smbus_read_i2c_block_data(sdata->client,
+-					    S6SY761_READ_ONE_EVENT,
+-					    S6SY761_EVENT_SIZE,
+-					    buffer);
+-	if (ret < 0)
+-		return ret;
+-
+-	event = (buffer[0] >> 2) & 0xf;
++	/*
++	 * WawaOS: the chip only reports "boot complete" once after power-up.
++	 * After a warm restart (or a driver re-bind) it is still powered and
++	 * running, so that event is gone. The S8 touch power comes from the
++	 * main PMIC (no driver yet), so instead of a power cycle send the
++	 * chip's software reset, like Samsung's sec_ts driver, and wait for
++	 * a fresh "boot complete".
++	 */
++	for (int attempt = 0; attempt < 2; attempt++) {
++		int tries;
++
++		if (attempt) {
++			dev_info(&sdata->client->dev,
++				 "wawa: no boot-complete event (got %02x %02x), software reset\n",
++				 buffer[0], buffer[1]);
++			ret = i2c_smbus_write_byte(sdata->client, S6SY761_SW_RESET);
++			if (ret < 0)
++				return ret;
++			msleep(100);
++		}
+ 
+-	if ((event != S6SY761_EVENT_INFO &&
+-	     event != S6SY761_EVENT_VENDOR_INFO) ||
+-	    buffer[1] != S6SY761_INFO_BOOT_COMPLETE) {
+-		return -ENODEV;
++		for (tries = 0; tries < 50; tries++) {
++			ret = i2c_smbus_read_i2c_block_data(sdata->client,
++							    S6SY761_READ_ONE_EVENT,
++							    S6SY761_EVENT_SIZE,
++							    buffer);
++			if (ret < 0)
++				return ret;
++
++			event = (buffer[0] >> 2) & 0xf;
++			if ((event == S6SY761_EVENT_INFO ||
++			     event == S6SY761_EVENT_VENDOR_INFO) &&
++			    buffer[1] == S6SY761_INFO_BOOT_COMPLETE)
++				break;
++			/* before the reset, only look at the first event */
++			if (!attempt)
++				break;
++			msleep(20);
++		}
++		if (tries < 50 && (event == S6SY761_EVENT_INFO ||
++				   event == S6SY761_EVENT_VENDOR_INFO) &&
++		    buffer[1] == S6SY761_INFO_BOOT_COMPLETE)
++			break;
++		if (attempt)
++			return -ENODEV;
+ 	}
+ 
+ 	ret = i2c_smbus_read_byte_data(sdata->client, S6SY761_BOOT_STATUS);

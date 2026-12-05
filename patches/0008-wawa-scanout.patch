@@ -1,0 +1,308 @@
+diff --git a/drivers/soc/samsung/Makefile b/drivers/soc/samsung/Makefile
+index 240e0fe..53b539a 100644
+--- a/drivers/soc/samsung/Makefile
++++ b/drivers/soc/samsung/Makefile
+@@ -16,3 +16,4 @@ obj-$(CONFIG_EXYNOS_REGULATOR_COUPLER) += exynos-regulator-coupler.o
+ obj-$(CONFIG_SAMSUNG_PM_CHECK)	+= s3c-pm-check.o
+ obj-$(CONFIG_ARCH_EXYNOS)	+= wawa-abox.o
+ obj-$(CONFIG_ARCH_EXYNOS)	+= wawa-g3d.o
++obj-$(CONFIG_ARCH_EXYNOS)	+= wawa-scanout.o
+diff --git a/drivers/soc/samsung/wawa-scanout.c b/drivers/soc/samsung/wawa-scanout.c
+new file mode 100644
+index 000000000..50d2d8675
+--- /dev/null
++++ b/drivers/soc/samsung/wawa-scanout.c
+@@ -0,0 +1,293 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * wawa-scanout: the panel's own memory as a dma-buf, so the GPU can draw the
++ * screen directly (WawaOS GPU compositor, wawa-comp).
++ *
++ * The bootloader leaves the display engine scanning out a framebuffer at
++ * 0xcc000000 (the "simple-framebuffer" node, reserved no-map). simpledrm
++ * shows our pictures by copying each frame into it with the CPU, which the
++ * GPU screen test (build 1456) measured at 15.5 ms for a full 1440x2960
++ * frame, against 3 ms of GPU drawing. With this dma-buf the GPU renders
++ * straight into that memory and nothing is copied.
++ *
++ * /dev/wawa-scanout: ioctl WAWA_SCANOUT_FD(n) returns a new dma-buf fd for
++ * buffer n: 0 = the bootloader's framebuffer, 1 = a second buffer of the same
++ * size from CMA (build 2026-12-04, double buffering against tearing).
++ * WAWA_SCANOUT_FLIP(n) points the display's scan-out DMA (IDMA G0, base
++ * address 0x128B1040, read back as 0xcc000000 on the phone) at buffer n and
++ * asks DECON0 to load it at the next frame (SHADOW_REG_UPDATE_REQ 0x60:
++ * global + window 5, as Samsung's decon_reg_update_req_*), then waits until
++ * the request bits clear: from then on the panel reads the new buffer and
++ * the old one may be drawn into. The panel runs in command mode (frames
++ * pulled on TE every 16.7 ms), so without this the GPU drew into the picture
++ * while it was being sent: tearing. Closing the device flips back to 0, the
++ * buffer simpledrm (the CPU path) writes to. The region has no struct pages, so the sg table carries
++ * only the DMA address (dma_map_resource); Panfrost maps it with its own MMU
++ * and never needs the pages. CPU mmap gives a write-combined mapping.
++ *
++ * WAWA_SCANOUT_DCS (2026-12-04): sends one MIPI DSI command to the panel
++ * (S6E3HA6) through DSIM0's command FIFO, the way Samsung's dsim_write_data
++ * does on this SoC: payload words to PAYLOAD (0x5c), header to PKTHDR
++ * (0x58), then wait for "header FIFO empty" (INTSRC bit 28). 1 byte = DCS
++ * short write (0x05), 2 bytes = with a parameter (0x15), more = DCS long
++ * write (0x39). WawaOS uses it for: real brightness (AOR, register B1, the
++ * value Samsung's own tables use, behind the F0 5A 5A key) and to switch the
++ * panel off in standby (display off 0x28 + sleep in 0x10) and on again
++ * (sleep out 0x11, display on 0x29). Commands the kernel sends are logged.
++ */
++#include <linux/dma-buf.h>
++#include <linux/dma-mapping.h>
++#include <linux/fs.h>
++#include <linux/miscdevice.h>
++#include <linux/mm.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/scatterlist.h>
++#include <linux/slab.h>
++#include <linux/uaccess.h>
++
++#define WAWA_SCANOUT_FD		_IO('W', 1)
++#define WAWA_SCANOUT_FLIP	_IO('W', 2)
++struct ws_dcs { __u32 len; __u8 d[60]; };
++#define WAWA_SCANOUT_DCS	_IOW('W', 3, struct ws_dcs)
++
++#define DSIM0_BASE		0x12870000
++#define DSIM_INTSRC		0x50
++#define DSIM_INTSRC_PH_EMPTY	BIT(28)
++#define DSIM_PKTHDR		0x58
++#define DSIM_PAYLOAD		0x5c
++#define DSIM_FIFOCTRL		0x68
++#define DSIM_FIFO_FULL_PH	BIT(11)
++
++#define DECON0_BASE		0x12860000
++#define DECON_SHADOW_REQ	0x60
++#define SHADOW_GLOBAL		BIT(31)
++#define SHADOW_WIN5		BIT(5)
++#define IDMA_G0_BASE		0x128B1000
++#define IDMA_IN_BASE_ADDR_Y	0x40
++
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/platform_device.h>
++
++static phys_addr_t ws_phys[2];
++static size_t ws_size;		/* page aligned */
++static int ws_nbuf, ws_cur;
++static void __iomem *ws_decon, *ws_idma, *ws_dsim;
++static DEFINE_MUTEX(ws_lock);
++
++static struct sg_table *ws_map(struct dma_buf_attachment *a, enum dma_data_direction dir)
++{
++	phys_addr_t base = *(phys_addr_t *)a->dmabuf->priv;
++	struct sg_table *sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
++	dma_addr_t da;
++
++	if (!sgt)
++		return ERR_PTR(-ENOMEM);
++	if (sg_alloc_table(sgt, 1, GFP_KERNEL)) {
++		kfree(sgt);
++		return ERR_PTR(-ENOMEM);
++	}
++	da = dma_map_resource(a->dev, base, ws_size, dir, DMA_ATTR_SKIP_CPU_SYNC);
++	if (dma_mapping_error(a->dev, da)) {
++		sg_free_table(sgt);
++		kfree(sgt);
++		return ERR_PTR(-ENOMEM);
++	}
++	sg_dma_address(sgt->sgl) = da;
++	sg_dma_len(sgt->sgl) = ws_size;
++	return sgt;
++}
++
++static void ws_unmap(struct dma_buf_attachment *a, struct sg_table *sgt, enum dma_data_direction dir)
++{
++	dma_unmap_resource(a->dev, sg_dma_address(sgt->sgl), ws_size, dir, DMA_ATTR_SKIP_CPU_SYNC);
++	sg_free_table(sgt);
++	kfree(sgt);
++}
++
++static void ws_release(struct dma_buf *b)
++{
++}
++
++static int ws_mmap(struct dma_buf *b, struct vm_area_struct *vma)
++{
++	phys_addr_t base = *(phys_addr_t *)b->priv;
++	unsigned long len = vma->vm_end - vma->vm_start;
++
++	if (vma->vm_pgoff || len > ws_size)
++		return -EINVAL;
++	vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
++	return remap_pfn_range(vma, vma->vm_start, PHYS_PFN(base), len, vma->vm_page_prot);
++}
++
++static const struct dma_buf_ops ws_ops = {
++	.map_dma_buf = ws_map,
++	.unmap_dma_buf = ws_unmap,
++	.release = ws_release,
++	.mmap = ws_mmap,
++};
++
++/* show buffer n from the next frame on; lock held */
++static int ws_flip(int n)
++{
++	int i;
++
++	if (n < 0 || n >= ws_nbuf || !ws_decon || !ws_idma)
++		return -EINVAL;
++	writel(lower_32_bits(ws_phys[n]), ws_idma + IDMA_IN_BASE_ADDR_Y);
++	writel(readl(ws_decon + DECON_SHADOW_REQ) | SHADOW_GLOBAL | SHADOW_WIN5, ws_decon + DECON_SHADOW_REQ);
++	for (i = 0; i < 100; i++) {		/* a frame is 16.7 ms: give it 50 ms */
++		if (!(readl(ws_decon + DECON_SHADOW_REQ) & (SHADOW_GLOBAL | SHADOW_WIN5))) {
++			ws_cur = n;
++			return 0;
++		}
++		usleep_range(400, 600);
++	}
++	return -ETIMEDOUT;
++}
++
++static int ws_dcs_send(const struct ws_dcs *c)
++{
++	u32 id, d0, d1, i;
++
++	if (!ws_dsim || !c->len || c->len > sizeof(c->d))
++		return -EINVAL;
++	for (i = 0; i < 50 && (readl(ws_dsim + DSIM_FIFOCTRL) & DSIM_FIFO_FULL_PH); i++)
++		usleep_range(200, 300);
++	writel(DSIM_INTSRC_PH_EMPTY, ws_dsim + DSIM_INTSRC);		/* write 1 to clear */
++	if (c->len <= 2) {
++		id = c->len == 1 ? 0x05 : 0x15;
++		d0 = c->d[0];
++		d1 = c->len == 2 ? c->d[1] : 0;
++	} else {
++		for (i = 0; i < c->len; i += 4) {
++			u32 w = 0, k;
++
++			for (k = 0; k < 4 && i + k < c->len; k++)
++				w |= (u32)c->d[i + k] << (8 * k);
++			writel(w, ws_dsim + DSIM_PAYLOAD);
++		}
++		id = 0x39;
++		d0 = c->len & 0xff;
++		d1 = c->len >> 8;
++	}
++	writel(id | d0 << 8 | d1 << 16, ws_dsim + DSIM_PKTHDR);
++	for (i = 0; i < 200; i++) {		/* 50 ms at most (a frame is 16.7 ms) */
++		if (readl(ws_dsim + DSIM_INTSRC) & DSIM_INTSRC_PH_EMPTY)
++			return 0;
++		usleep_range(200, 300);
++	}
++	pr_warn("wawa-scanout: panel command %02x: no answer from DSIM\n", c->d[0]);
++	return -ETIMEDOUT;
++}
++
++static long ws_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
++{
++	DEFINE_DMA_BUF_EXPORT_INFO(exp);
++	struct dma_buf *buf;
++	int fd, ret;
++
++	if (cmd == WAWA_SCANOUT_FLIP) {
++		mutex_lock(&ws_lock);
++		ret = ws_flip(arg);
++		mutex_unlock(&ws_lock);
++		f->private_data = &ws_cur;	/* this opener flips: its close flips back */
++		return ret;
++	}
++	if (cmd == WAWA_SCANOUT_DCS) {
++		struct ws_dcs c;
++
++		if (copy_from_user(&c, (void __user *)arg, sizeof(c)))
++			return -EFAULT;
++		mutex_lock(&ws_lock);
++		ret = ws_dcs_send(&c);
++		mutex_unlock(&ws_lock);
++		pr_info_ratelimited("wawa-scanout: panel %*phN: %d\n", (int)min_t(u32, c.len, 8), c.d, ret);
++		return ret;
++	}
++	if (cmd != WAWA_SCANOUT_FD)
++		return -ENOTTY;
++	if (arg >= ws_nbuf)
++		return -EINVAL;
++	exp.ops = &ws_ops;
++	exp.size = ws_size;
++	exp.flags = O_RDWR;
++	exp.priv = &ws_phys[arg];	/* dma_buf_export refuses a NULL priv */
++	buf = dma_buf_export(&exp);
++	if (IS_ERR(buf))
++		return PTR_ERR(buf);
++	fd = dma_buf_fd(buf, O_CLOEXEC);
++	if (fd < 0)
++		dma_buf_put(buf);
++	return fd;
++}
++
++/* the CPU path (simpledrm) only ever writes buffer 0: show it again when
++ * the one who flipped (the compositor) goes away, not when the UI closes
++ * the device it only sends panel commands through */
++static int ws_release_file(struct inode *i, struct file *f)
++{
++	mutex_lock(&ws_lock);
++	if (f->private_data == &ws_cur && ws_cur != 0)
++		ws_flip(0);
++	mutex_unlock(&ws_lock);
++	return 0;
++}
++
++static const struct file_operations ws_fops = {
++	.owner = THIS_MODULE,
++	.unlocked_ioctl = ws_ioctl,
++	.release = ws_release_file,
++};
++
++static struct miscdevice ws_dev = {
++	.minor = MISC_DYNAMIC_MINOR,
++	.name = "wawa-scanout",
++	.fops = &ws_fops,
++	.mode = 0600,
++};
++
++static int __init ws_init(void)
++{
++	struct device_node *np = of_find_compatible_node(NULL, NULL, "simple-framebuffer");
++	struct platform_device *pd;
++	struct resource r;
++	dma_addr_t da;
++	void *va;
++	int ret;
++
++	if (!np)
++		return -ENODEV;
++	ret = of_address_to_resource(np, 0, &r);
++	of_node_put(np);
++	if (ret)
++		return ret;
++	ws_phys[0] = r.start;
++	ws_size = PAGE_ALIGN(resource_size(&r));
++	ws_nbuf = 1;
++	pr_info("wawa-scanout: panel memory %pa, %zu bytes\n", &ws_phys[0], ws_size);
++
++	/* the second buffer: physically contiguous (the scan-out DMA has no
++	 * IOMMU set up), below 4 GB (32-bit address register) */
++	pd = platform_device_register_simple("wawa-scanout", -1, NULL, 0);
++	if (!IS_ERR(pd) && !dma_coerce_mask_and_coherent(&pd->dev, DMA_BIT_MASK(32))) {
++		va = dma_alloc_attrs(&pd->dev, ws_size, &da, GFP_KERNEL, DMA_ATTR_NO_KERNEL_MAPPING);
++		if (va) {
++			ws_phys[1] = da;	/* no IOMMU: DMA address = physical */
++			ws_nbuf = 2;
++			pr_info("wawa-scanout: second buffer %pad\n", &da);
++		} else
++			pr_warn("wawa-scanout: no memory for a second buffer, single buffer only\n");
++	}
++	ws_decon = ioremap(DECON0_BASE, 0x1000);
++	ws_idma = ioremap(IDMA_G0_BASE, 0x100);
++	ws_dsim = ioremap(DSIM0_BASE, 0x100);
++	if (ws_idma)
++		pr_info("wawa-scanout: display reads %08x\n", readl(ws_idma + IDMA_IN_BASE_ADDR_Y));
++	return misc_register(&ws_dev);
++}
++late_initcall(ws_init);
++MODULE_DESCRIPTION("WawaOS: panel memory as a dma-buf for the GPU");
++MODULE_LICENSE("GPL");

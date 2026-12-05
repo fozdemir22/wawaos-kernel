@@ -1,0 +1,1661 @@
+diff --git a/drivers/soc/samsung/Makefile b/drivers/soc/samsung/Makefile
+index 636a76260..447a12779 100644
+--- a/drivers/soc/samsung/Makefile
++++ b/drivers/soc/samsung/Makefile
+@@ -14,3 +14,4 @@ obj-$(CONFIG_EXYNOS_PMU_ARM_DRIVERS)	+= exynos3250-pmu.o exynos4-pmu.o \
+ obj-$(CONFIG_EXYNOS_REGULATOR_COUPLER) += exynos-regulator-coupler.o
+ 
+ obj-$(CONFIG_SAMSUNG_PM_CHECK)	+= s3c-pm-check.o
++obj-$(CONFIG_ARCH_EXYNOS)	+= wawa-abox.o
+diff --git a/drivers/soc/samsung/wawa-abox.c b/drivers/soc/samsung/wawa-abox.c
+new file mode 100644
+index 000000000..d04eb1cce
+--- /dev/null
++++ b/drivers/soc/samsung/wawa-abox.c
+@@ -0,0 +1,1646 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * WawaOS: Exynos 8895 ABOX audio block driven by Samsung's "calliope" DSP
++ * firmware (calliope_sram.bin / calliope_dram.bin from the LineageOS
++ * universal8895 vendor blobs, installed in /system/lib/firmware).
++ *
++ * Step 1 (this file): boot the ABOX Cortex-A7 and wait for its "boot done"
++ * message. No playback yet: /dev/wawa-pcm accepts and drops audio.
++ *
++ * The boot follows Samsung's sound/soc/samsung/abox/abox.c abox_enable():
++ *   cpu off -> secure handshake (smc 0x82000501, PMU magic 0xAB0CAB0C) ->
++ *   sysreg MISC_CON/L2_CACHE_CON = 1 -> AUDIF 24.576 MHz -> ABOX GIC init
++ *   (secure writes through SMC_CMD_REG) -> firmware into SRAM (0x13F00000)
++ *   and DRAM (IOVA 0x80000000, 12 MB) -> SYSPOWER_CTRL = 1 -> cpu power +
++ *   enable -> pad retention release -> wait for IPC_SYSTEM/ABOX_BOOT_DONE.
++ *
++ * The A7 sees DRAM through sysmmu_aud0 (0x13E30000). Instead of the IOMMU
++ * framework we write its two-level page table here (format from Samsung's
++ * drivers/iommu/exynos-iommu.h: lv1 = 4096 x 1 MB, lv2 = 256 x 4 KB, entries
++ * = phys >> 4 | 1 (table) / 2 (small page)). Mappings exactly as abox.c:
++ * firmware DRAM at 0x80000000, PMU 0x16480000 (64 KB) and chipid 0x10000000
++ * 1:1, plus our playback buffer at 0x81000000 (IOVA_RDMA_BUFFER(0)).
++ *
++ * Log: dmesg (boot.log) and /sys/class/misc/wawa-pcm/log.
++ */
++#include <linux/arm-smccc.h>
++#include <linux/delay.h>
++#include <linux/dma-mapping.h>
++#include <linux/firmware.h>
++#include <linux/fs.h>
++#include <linux/io.h>
++#include <linux/ktime.h>
++#include <linux/mfd/syscon.h>
++#include <linux/miscdevice.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++#include <linux/slab.h>
++#include <linux/uaccess.h>
++
++/* PMU (abox.c / pmucal_local_exynos8895.h) */
++#define PMU_ABOX_CONF		0x4000
++#define PMU_ABOX_STATUS		0x4004
++#define PMU_GPIO_MODE_ABOX	0x1308
++#define PMU_PAD_RET_ABOX	0x3048
++#define PMU_ABOX_MAGIC		0x0814
++#define ABOX_MAGIC_VALUE	0xAB0CAB0C
++#define PMU_CA7_CONF		0x2520		/* bit 0 local power */
++#define PMU_CA7_STATUS		0x2524		/* bit 0 on */
++#define PMU_CA7_OPTION		0x2528		/* bit 15 enable cpu */
++/* CMU_ABOX */
++#define CMU_PLL_CON0		0x0120
++#define CMU_PLL_CON3		0x012c
++#define CMU_MUX_CPU		0x1000
++/* port-dependent: w->port 0 = UAIF0 (codec, earpiece), 4 = UAIF4 (speaker amp
++ * MAX98506, gph0-5..7). cmucal-sfr.c: MUX UAIF4 0x1014, DIV UAIF4 0x1838,
++ * gates BCLK_UAIF4 0x2034, RSTnSYNC UAIF4 0x20ac. */
++#define CMU_MUX_UAIF0		(w->port ? 0x1014 : 0x1004)
++#define CMU_DIV_AUDIF		0x1800
++#define CMU_DIV_BUS		0x1804
++#define CMU_DIV_CPU_ACLK	0x180c
++#define CMU_DIV_PLL		0x1820
++#define CMU_DIV_UAIF0		(w->port ? 0x1838 : 0x1828)
++/* every ABOX gate listed in Samsung's cmucal-sfr.c (the range has holes:
++ * touching an unlisted offset aborts, build 1833) */
++static const u16 abox_gates[] = {
++	0x2000, 0x2004, 0x2008, 0x2018, 0x201c, 0x2020, 0x2024, 0x2028, 0x202c,
++	0x2030, 0x2034, 0x2038, 0x203c, 0x2040, 0x2048, 0x204c, 0x2050, 0x2058,
++	0x205c, 0x2060, 0x2064, 0x2068, 0x206c, 0x2070, 0x2074, 0x2078, 0x207c,
++	0x2080, 0x2084, 0x2088, 0x208c, 0x2090, 0x2094, 0x2098, 0x209c, 0x20a0,
++	0x20a4, 0x20a8, 0x20ac, 0x20b0, 0x20b4, 0x20b8, 0x20bc, 0x20c0, 0x20c4,
++};
++/* ABOX SFR (abox.h) */
++#define ABOX_IP_INDEX		0x0000
++#define ABOX_VERSION		0x0004
++#define ABOX_SYSPOWER_CTRL	0x0010
++#define ABOX_SYSPOWER_STATUS	0x0014
++#define ABOX_SYSTEM_CONFIG0	0x0020
++#define ABOX_REMAP_MASK		0x0024
++#define ABOX_REMAP_ADDR		0x0028
++#define ABOX_DYN_CLOCK_OFF	0x0030
++#define ABOX_ROUTE_CTRL0	0x0040
++#define ABOX_ROUTE_CTRL1	0x0044
++#define ABOX_SPUM_CTRL0		0x0300
++#define ABOX_SPUM_CTRL3		0x030C
++#define WDMA1			0x2100
++#define IPC_PCMCAPTURE		3
++#define IOVA_WDMA_BUFFER1	0x82100000u
++#define CAP_STORE		(400 * 1024)
++#define ABOX_SPUS_CTRL0		0x0200
++#define ABOX_SPUS_CTRL1		0x0204
++#define ABOX_SPUS_CTRL2		0x0208
++#define ABOX_SPUS_CTRL3		0x020c
++#define ABOX_UAIF0_CTRL0	(0x0500 + 0x10 * w->port)
++#define ABOX_UAIF0_CTRL1	(0x0504 + 0x10 * w->port)
++#define ABOX_UAIF0_STATUS	(0x050c + 0x10 * w->port)
++#define RDMA0			0x1000
++#define RDMA_CTRL0		0x00
++#define RDMA_BUF_STR		0x08
++#define RDMA_BUF_END		0x0c
++#define RDMA_STATUS		0x20
++#define FMT_S16_STEREO		(1 | (1 << 3))	/* abox.c get_sample_format(16, 2) */
++#define ABOX_CA7_PC		0x2c3c
++#define ABOX_CA7_L2C_STATUS	0x2c40
++/* sysreg */
++#define SYSREG_L2_CACHE_CON	0x0328
++#define SYSREG_MISC_CON		0x032c
++/* sysmmu (Samsung exynos-iommu.h) */
++#define MMU_CTRL		0x000
++#define MMU_CFG			0x004
++#define MMU_STATUS		0x008
++#define MMU_PT_BASE_PPN		0x00c
++#define MMU_FLUSH		0x010
++#define MMU_VERSION		0x034
++#define MMU_INT_STATUS		0x060
++#define MMU_INT_CLEAR		0x064
++#define MMU_FAULT_ADDR		0x070	/* v7 layout (Samsung exynos-iommu.c); 0x30 CAPA aborts (build 2045) */
++#define MMU_FAULT_INFO		0x078
++#define MMU_CTRL_ENABLE		0x5
++#define MMU_CTRL_BLOCK		0x7
++/* ABOX GIC */
++#define GICD_PHYS		0x13ef1000
++#define GICC_PHYS		0x13ef2000
++#define GICD_CTLR		0x000
++#define GICD_IGROUPR0		0x080
++#define GICD_IPRIORITYR		0x400
++#define GICD_SGIR		0xf00
++#define GICC_CTLR		0x000
++#define GICC_PMR		0x004
++#define GICC_IAR		0x00c
++#define GICC_EOIR		0x010
++#define GICC_DIR		0x1000
++/* Samsung SMC register service (include/linux/smc.h) */
++#define SMC_CMD_REG		((unsigned long)-101L)
++#define SMC_REG_ID_SFR_W(a)	((1UL << 30) | ((a) >> 2))
++/* SRAM layout (exynos8895.dtsi abox node) */
++#define SRAM_SIZE		0x31000
++#define IPC_TX			0x30000
++#define IPC_RX			0x30300
++#define IPC_TX_ACK		0x302fc
++#define IPC_RX_ACK		0x305fc
++#define SRAM_VERSION_MSG	0x30040
++/* IPC (abox_ipc.h) */
++#define IPC_SYSTEM		1
++#define ABOX_BOOT_DONE		3
++#define ABOX_RESUME		2
++#define ABOX_CHANGE_GEAR	4
++#define ABOX_CHANGED_GEAR	9
++#define PCM_SYNCHRONIZE		21
++#define ABOX_CPU_GEAR_BOOT	0xB00D
++#define IPC_PCMPLAYBACK		2
++#define IPC_ABOX_CONFIG		0xA
++#define PCM_PLTDAI_OPEN		11
++#define PCM_PLTDAI_CLOSE	12
++#define PCM_PLTDAI_HW_PARAMS	14
++#define PCM_PLTDAI_HW_FREE	15
++#define PCM_PLTDAI_PREPARE	16
++#define PCM_PLTDAI_TRIGGER	17
++#define PCM_PLTDAI_POINTER	18
++#define PCM_SET_BUFFER		20
++#define SET_MIXER_SAMPLE_RATE	1
++#define SET_INMUX4_SAMPLE_RATE	9
++#define SET_MIXER_FORMAT	0x10
++/* ABOX_IPC_MSG = { ipcid, task_id, union msg } with the union 756 bytes
++ * (IPC_SYSTEM_MSG); the TX area is 0x2FC = 764 bytes. For PCMTASK: type =
++ * msgtype, p[0] = channel_id, p[1..3] = params; for CONFIG: p[0..1]. */
++struct abox_msg {
++	s32 ipcid, task_id, type, p[188];
++};
++static_assert(sizeof(struct abox_msg) == 764);
++/* IOVA (abox.h) */
++#define IOVA_DRAM_FIRMWARE	0x80000000u
++#define DRAM_FW_CHUNKS		12		/* 12 x 1 MB = DRAM_FIRMWARE_SIZE */
++#define IOVA_RDMA_BUFFER0	0x81000000u
++#define IOVA_IVA_FIRMWARE	0x90000000u
++#define IVA_FW_SIZE		SZ_512K
++/* VSS = voice firmware area in the modem's shared memory (abox.c maps it at
++ * 0xA0000000). No modem here: give the A7 zeroed memory there, so the VSS
++ * magic at +0x500000 (abox_vss.c VSS_MAGIC_OFFSET) reads 0 = no VSS.
++ * Build 2059 faulted at 0xA0570000. */
++#define IOVA_VSS_FIRMWARE	0xA0000000u
++#define VSS_CHUNKS		8
++#define LV2_TABLES		32
++
++#define BUF_BYTES		(64 * 1024)
++#define PERIOD_BYTES		(4 * 1024)
++
++struct wabox {
++	/* build 1640 loopback capture (codec AIF1RX -> AIF1TX -> UAIF0 MIC ->
++	 * NSRC0 -> SPUM ASRC1 -> SIFM0 -> WDMA1, abox.c DAPM routes) */
++	void *cbuf; dma_addr_t cdma; u8 *cstore; u32 clen, clast; bool capturing; u32 cmoves;
++	struct device *dev;
++	void __iomem *sfr, *cmu, *gpio, *smmu, *sram, *sysreg, *gicd, *gicc;
++	struct regmap *pmu;
++	struct mutex lock;
++	struct miscdevice misc;
++	void *buf;			/* playback ring (for step 2) */
++	dma_addr_t dma;
++	u32 *pt;			/* lv1 (16 KB) + LV2_TABLES x 1 KB */
++	dma_addr_t pt_dma;
++	int lv2_used;
++	u8 lv2_slot[4096];		/* lv1 index -> lv2 table + 1 */
++	void *iva;			/* IVA firmware area, IOVA 0x90000000 (build 2052 fault) */
++	dma_addr_t iva_dma;
++	void *vss[VSS_CHUNKS];
++	dma_addr_t vss_dma[VSS_CHUNKS];
++	void *fw[DRAM_FW_CHUNKS];
++	dma_addr_t fw_dma[DRAM_FW_CHUNKS];
++	bool powered, mapped, booted, running;
++	u32 log_iova, dump_iova[16], dump_size[16];
++	char dump_name[16][24];
++	int ndump;
++	u64 written;
++	u32 skips;
++	u32 dyn_saved, qch_saved, opt_saved;
++	bool master_ok;
++	ktime_t t0;
++	int periods, traces;
++	int boot_err;
++	u32 version;
++	char log[16384];
++	int loglen;
++	int mux_force;			/* -1 auto, 0/1 forced CMU mux select */
++	int port;			/* 0 = UAIF0 (codec), 4 = UAIF4 (speaker amp) */
++	bool slave;			/* UAIF0 I2S slave: the codec drives BCLK/LRCLK */
++	bool asrc_off;			/* SPUS ASRC0 bypassed */
++	bool bclk_inv;			/* UAIF0 CTRL1 BCLK_POLARITY = 0 */
++	u32 snap[96];
++	int gear_replies;
++	u64 hw_total;			/* bytes the RDMA has consumed */
++	u32 hw_last;
++	ktime_t hw_moved;
++	bool hw_stalled;
++};
++
++static void wlog(struct wabox *w, const char *fmt, ...)
++{
++	va_list ap;
++	char line[200];
++	int n;
++
++	va_start(ap, fmt);
++	n = vscnprintf(line, sizeof(line), fmt, ap);
++	va_end(ap);
++	dev_info(w->dev, "%s\n", line);
++	if (w->loglen + n + 2 < sizeof(w->log)) {
++		memcpy(w->log + w->loglen, line, n);
++		w->loglen += n;
++		w->log[w->loglen++] = '\n';
++		w->log[w->loglen] = 0;
++	}
++}
++
++static u32 pmu_rd(struct wabox *w, u32 off)
++{
++	u32 v = 0;
++
++	regmap_read(w->pmu, off, &v);
++	return v;
++}
++
++static void cmu_div(struct wabox *w, u32 off, u32 mask, u32 val)
++{
++	u32 v = readl(w->cmu + off);
++	int i;
++
++	writel((v & ~mask) | val, w->cmu + off);
++	for (i = 0; i < 1000 && (readl(w->cmu + off) & BIT(16)); i++)
++		udelay(1);
++	wlog(w, "  cmu %04x: %08x -> %08x", off, v, readl(w->cmu + off));
++}
++
++static long smc_sfr_w(u32 addr, u32 val)
++{
++	struct arm_smccc_res res;
++
++	arm_smccc_smc(SMC_CMD_REG, SMC_REG_ID_SFR_W(addr), val, 0, 0, 0, 0, 0, &res);
++	return (long)res.a0;
++}
++
++static void dump_state(struct wabox *w, const char *when)
++{
++	u32 st = pmu_rd(w, PMU_CA7_STATUS);
++
++	/* CA7 debug registers only while the A7 is powered */
++	if (st & 1)
++		wlog(w, "[%s] ca7 pc %08x l2c %08x", when, readl(w->sfr + ABOX_CA7_PC),
++		     readl(w->sfr + ABOX_CA7_L2C_STATUS));
++	wlog(w, "[%s] pmu ca7 conf %08x status %08x option %08x | syspower %08x/%08x", when,
++	     pmu_rd(w, PMU_CA7_CONF), st, pmu_rd(w, PMU_CA7_OPTION),
++	     readl(w->sfr + ABOX_SYSPOWER_CTRL), readl(w->sfr + ABOX_SYSPOWER_STATUS));
++	wlog(w, "   mmu ctrl %08x status %08x int %08x fault %08x info %08x | tx_ack %x rx_ack %x",
++	     readl(w->smmu + MMU_CTRL), readl(w->smmu + MMU_STATUS),
++	     readl(w->smmu + MMU_INT_STATUS), readl(w->smmu + MMU_FAULT_ADDR),
++	     readl(w->smmu + MMU_FAULT_INFO), readl(w->sram + IPC_TX_ACK),
++	     readl(w->sram + IPC_RX_ACK));
++}
++
++/* power island, clocks, I2S pins (worked in builds 1842/1849) */
++static int wabox_power_on(struct wabox *w)
++{
++	u32 st = 0, v;
++	int i;
++
++	if (w->powered)
++		return 0;
++	wlog(w, "1. ABOX power status before: %08x", pmu_rd(w, PMU_ABOX_STATUS));
++	regmap_update_bits(w->pmu, PMU_ABOX_CONF, 0xf, 0xf);
++	for (i = 0; i < 1000; i++) {
++		st = pmu_rd(w, PMU_ABOX_STATUS);
++		if ((st & 0xf) == 0xf)
++			break;
++		udelay(10);
++	}
++	if ((st & 0xf) != 0xf) {
++		wlog(w, "   ABOX power did not come on: %08x", st);
++		return -ETIMEDOUT;
++	}
++	v = readl(w->cmu + CMU_PLL_CON0);
++	wlog(w, "2. PLL_AUD con0 %08x con3 %08x, mux cpu %08x, div pll %08x bus %08x cpu_aclk %08x",
++	     v, readl(w->cmu + CMU_PLL_CON3), readl(w->cmu + CMU_MUX_CPU),
++	     readl(w->cmu + CMU_DIV_PLL), readl(w->cmu + CMU_DIV_BUS),
++	     readl(w->cmu + CMU_DIV_CPU_ACLK));
++	if (!(v & BIT(31)) || !(v & BIT(29))) {
++		/* the bootloader always left it running at 1179.648 MHz; don't
++		 * guess the DSP clock tree if it didn't */
++		wlog(w, "   PLL_AUD not running, stopping here");
++		return -ENODEV;
++	}
++	/* AUDIF = PLL / 48 = 24.576 MHz (abox.c AUDIF_RATE_HZ),
++	 * UAIF0 = AUDIF / 16 = 1.536 MHz (48 kHz x 32 bit clocks) */
++	cmu_div(w, CMU_DIV_AUDIF, 0x1ff, 47);
++	cmu_div(w, CMU_DIV_UAIF0, 0x1f, 15);
++	v = readl(w->cmu + CMU_MUX_UAIF0);
++	writel(v & ~1, w->cmu + CMU_MUX_UAIF0);
++	for (i = 0; i < ARRAY_SIZE(abox_gates); i++) {
++		v = readl(w->cmu + abox_gates[i]);
++		writel(v | BIT(20) | BIT(21), w->cmu + abox_gates[i]);
++	}
++	wlog(w, "   %d gates on; cca7 2040 %08x smmu 20b0 %08x", (int)ARRAY_SIZE(abox_gates),
++	     readl(w->cmu + 0x2040), readl(w->cmu + 0x20b0));
++	/* I2S pins gph0-1..4 function 2 (gph0-0 = codec MCLK stays) */
++	v = readl(w->gpio + 0x0);
++	writel((v & ~0x000ffff0) | 0x00022220, w->gpio + 0x0);
++	w->powered = true;
++	return 0;
++}
++
++static int smmu_map_page(struct wabox *w, u32 iova, phys_addr_t pa)
++{
++	u32 l1 = iova >> 20, *lv2;
++	int slot = w->lv2_slot[l1];
++
++	if (!slot) {
++		if (w->lv2_used >= LV2_TABLES)
++			return -ENOSPC;
++		slot = ++w->lv2_used;
++		w->lv2_slot[l1] = slot;
++		w->pt[l1] = (u32)((w->pt_dma + 16384 + 1024 * (slot - 1)) >> 4) | 1;
++	}
++	lv2 = w->pt + 4096 + 256 * (slot - 1);
++	lv2[(iova >> 12) & 0xff] = (u32)(pa >> 4) | 2;
++	return 0;
++}
++
++static int smmu_map(struct wabox *w, u32 iova, phys_addr_t pa, u32 size)
++{
++	u32 off;
++	int ret;
++
++	for (off = 0; off < size; off += SZ_4K) {
++		ret = smmu_map_page(w, iova + off, pa + off);
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
++
++static int wabox_setup_mmu(struct wabox *w)
++{
++	int i, ret = 0;
++
++	if (w->mapped)
++		return 0;
++	if (w->pt_dma & 0x3fff) {
++		wlog(w, "page table %pad not 16 KB aligned", &w->pt_dma);
++		return -EINVAL;
++	}
++	for (i = 0; i < DRAM_FW_CHUNKS && !ret; i++)
++		ret = smmu_map(w, IOVA_DRAM_FIRMWARE + i * SZ_1M, w->fw_dma[i], SZ_1M);
++	if (!ret)
++		ret = smmu_map(w, IOVA_IVA_FIRMWARE, w->iva_dma, IVA_FW_SIZE);
++	for (i = 0; i < VSS_CHUNKS && !ret; i++)
++		ret = smmu_map(w, IOVA_VSS_FIRMWARE + i * SZ_1M, w->vss_dma[i], SZ_1M);
++	if (!ret)
++		ret = smmu_map(w, 0x16480000, 0x16480000, 0x10000);
++	if (!ret)
++		ret = smmu_map(w, 0x10000000, 0x10000000, SZ_4K);
++	if (!ret)
++		ret = smmu_map(w, IOVA_RDMA_BUFFER0, w->dma, BUF_BYTES);
++	if (!ret)
++		ret = smmu_map(w, IOVA_WDMA_BUFFER1, w->cdma, BUF_BYTES);
++	if (ret) {
++		wlog(w, "page table full (%d)", ret);
++		return ret;
++	}
++	wmb();
++	wlog(w, "4. sysmmu: version %08x cfg %08x ctrl %08x; table %pad, %d lv2 tables",
++	     readl(w->smmu + MMU_VERSION),
++	     readl(w->smmu + MMU_CFG), readl(w->smmu + MMU_CTRL), &w->pt_dma, w->lv2_used);
++	writel(MMU_CTRL_BLOCK, w->smmu + MMU_CTRL);
++	for (i = 0; i < 1000 && !(readl(w->smmu + MMU_STATUS) & 1); i++)
++		udelay(1);
++	writel((u32)(w->pt_dma >> 12), w->smmu + MMU_PT_BASE_PPN);
++	writel(1, w->smmu + MMU_FLUSH);
++	writel(readl(w->smmu + MMU_INT_STATUS), w->smmu + MMU_INT_CLEAR);
++	writel(MMU_CTRL_ENABLE, w->smmu + MMU_CTRL);
++	wlog(w, "   enabled: ctrl %08x status %08x ppn %08x (blocked after %d us)",
++	     readl(w->smmu + MMU_CTRL), readl(w->smmu + MMU_STATUS),
++	     readl(w->smmu + MMU_PT_BASE_PPN), i);
++	w->mapped = true;
++	return 0;
++}
++
++static void ca7_off(struct wabox *w)
++{
++	regmap_update_bits(w->pmu, PMU_CA7_OPTION, BIT(15), 0);
++	regmap_update_bits(w->pmu, PMU_CA7_CONF, BIT(0), 0);
++}
++
++static void gic_ack(struct wabox *w)
++{
++	u32 iar;
++	int n;
++
++	for (n = 0; n < 8; n++) {
++		iar = readl(w->gicc + GICC_IAR);
++		if ((iar & 0x3ff) >= 1021)
++			return;
++		writel(iar, w->gicc + GICC_EOIR);
++		if ((iar & 0x3ff) < 16)
++			writel(iar, w->gicc + GICC_DIR);
++	}
++}
++
++/* read one message the DSP put in SRAM; true when it means "booted" */
++static bool ipc_rx(struct wabox *w)
++{
++	u32 m[6];
++	int i;
++
++	for (i = 0; i < 6; i++)
++		m[i] = readl(w->sram + IPC_RX + 4 * i);
++	writel(0, w->sram + IPC_RX_ACK);
++	wlog(w, "   DSP says: ipc %u task %d type %u p1 %08x p2 %08x p3 %08x",
++	     m[0], m[1], m[2], m[3], m[4], m[5]);
++	if (m[0] != IPC_SYSTEM)
++		return false;
++	if (m[2] == ABOX_BOOT_DONE) {
++		w->version = m[5];
++		return true;
++	}
++	return m[2] == ABOX_CHANGE_GEAR && m[4] == ABOX_CPU_GEAR_BOOT;
++}
++
++static int wabox_boot(struct wabox *w)
++{
++	const struct firmware *fs = NULL, *fd = NULL, *fi = NULL;
++	void __iomem *chipid;
++	u32 id0 = 0, id4 = 0, v;
++	bool secure, done = false;
++	ktime_t t0;
++	size_t off;
++	long r;
++	int i, ret;
++
++	ret = wabox_power_on(w);
++	if (ret)
++		return ret;
++
++	ret = request_firmware(&fs, "calliope_sram.bin", w->dev);
++	if (!ret)
++		ret = request_firmware(&fd, "calliope_dram.bin", w->dev);
++	if (ret) {
++		wlog(w, "firmware missing (%d): need calliope_{sram,dram}.bin in /system/lib/firmware", ret);
++		goto out;
++	}
++	/* optional in Samsung's driver, but the A7 reads it at boot: build 2052
++	 * stopped with a sysmmu fault at 0x9000e050 = 0x90000000 + its size */
++	if (request_firmware(&fi, "calliope_iva.bin", w->dev))
++		fi = NULL;
++	wlog(w, "3. firmware: sram %zu bytes, dram %zu bytes, iva %zu bytes", fs->size, fd->size,
++	     fi ? fi->size : 0);
++	if (fi && fi->size > IVA_FW_SIZE) {
++		ret = -EFBIG;
++		goto out;
++	}
++	if (fs->size > SRAM_SIZE || fd->size > DRAM_FW_CHUNKS * SZ_1M) {
++		ret = -EFBIG;
++		goto out;
++	}
++
++	ret = wabox_setup_mmu(w);
++	if (ret)
++		goto out;
++
++	dump_state(w, "before");
++	ca7_off(w);
++
++	chipid = ioremap(0x10000000, 0x20);
++	if (chipid) {
++		id0 = readl(chipid);
++		id4 = readl(chipid + 0x10);
++		iounmap(chipid);
++	}
++	secure = id0 == 0xE8895000 && id4 == 0;
++	wlog(w, "5. chipid %08x / %08x -> %s GIC", id0, id4, secure ? "secure" : "non-secure");
++	if (secure) {
++		struct arm_smccc_res res;
++
++		regmap_write(w->pmu, PMU_ABOX_MAGIC, 0);
++		arm_smccc_smc(0x82000501, 0, 0, 0, 0, 0, 0, 0, &res);
++		for (i = 0; i < 1000; i++) {
++			v = pmu_rd(w, PMU_ABOX_MAGIC);
++			if (v == ABOX_MAGIC_VALUE)
++				break;
++			udelay(10);
++		}
++		wlog(w, "   smc 0x82000501 -> %ld, magic %08x after %d x 10 us", (long)res.a0, v, i);
++		ca7_off(w);
++	}
++
++	writel(1, w->sysreg + SYSREG_MISC_CON);
++	writel(1, w->sysreg + SYSREG_L2_CACHE_CON);
++	wlog(w, "6. sysreg misc %08x l2 %08x", readl(w->sysreg + SYSREG_MISC_CON),
++	     readl(w->sysreg + SYSREG_L2_CACHE_CON));
++
++	/* ABOX GIC (abox_gic.c abox_gic_init_gic) */
++	r = smc_sfr_w(GICC_PHYS + GICC_PMR, 0xff);
++	r |= smc_sfr_w(GICD_PHYS + GICD_CTLR, 0x3);
++	if (secure)
++		r |= smc_sfr_w(GICD_PHYS + GICD_IGROUPR0, 0xffffffff);
++	for (i = 0; i < 40; i++)
++		r |= smc_sfr_w(GICD_PHYS + GICD_IPRIORITYR + i * 4, 0x10101010);
++	writel(0x3, w->gicc + GICC_CTLR);
++	wlog(w, "7. ABOX GIC init through SMC: result bits %lx", r);
++
++	/* firmware download (abox_download_firmware) */
++	memset_io(w->sram, 0, SRAM_SIZE);
++	memcpy_toio(w->sram, fs->data, fs->size);
++	for (off = 0; off < fd->size; off += SZ_1M)
++		memcpy(w->fw[off / SZ_1M], fd->data + off, min_t(size_t, SZ_1M, fd->size - off));
++	memset(w->iva, 0, IVA_FW_SIZE);
++	for (i = 0; i < VSS_CHUNKS; i++)
++		memset(w->vss[i], 0, SZ_1M);
++	if (fi)
++		memcpy(w->iva, fi->data, fi->size);
++	wmb();
++	wlog(w, "8. firmware copied; sram[0..3] %08x %08x %08x %08x",
++	     readl(w->sram), readl(w->sram + 4), readl(w->sram + 8), readl(w->sram + 12));
++
++	writel(1, w->sfr + ABOX_SYSPOWER_CTRL);		/* request_dram_on */
++	regmap_update_bits(w->pmu, PMU_CA7_CONF, BIT(0), BIT(0));
++	regmap_update_bits(w->pmu, PMU_CA7_OPTION, BIT(15), BIT(15));
++	for (i = 0; i < 1000; i++) {
++		if (pmu_rd(w, PMU_CA7_STATUS) & 1)
++			break;
++		udelay(100);
++	}
++	wlog(w, "9. A7 power on: status %08x after %d x 100 us", pmu_rd(w, PMU_CA7_STATUS), i);
++	regmap_update_bits(w->pmu, PMU_PAD_RET_ABOX, BIT(28), BIT(28));
++	regmap_update_bits(w->pmu, PMU_GPIO_MODE_ABOX, BIT(0), BIT(0));
++
++	/* wait for "boot done" (Samsung allows 10 s; it normally takes ms) */
++	t0 = ktime_get();
++	for (i = 0; ktime_ms_delta(ktime_get(), t0) < 3000 && !done; i++) {
++		gic_ack(w);
++		if (readl(w->sram + IPC_RX_ACK)) {
++			wlog(w, "   t=%lld ms:", ktime_ms_delta(ktime_get(), t0));
++			done = ipc_rx(w);
++		}
++		if (i % 250 == 0)
++			dump_state(w, "waiting");
++		usleep_range(1000, 1500);
++	}
++	dump_state(w, done ? "booted" : "timeout");
++	if (done) {
++		if (!w->version)
++			w->version = readl(w->sram + SRAM_VERSION_MSG + 20);
++		wlog(w, "10. Calliope is READY after %lld ms, version %c%c%c%c (%08x)",
++		     ktime_ms_delta(ktime_get(), t0), (w->version >> 24) & 0xff,
++		     (w->version >> 16) & 0xff, (w->version >> 8) & 0xff, w->version & 0xff,
++		     w->version);
++		w->booted = true;
++		ret = 0;
++	} else {
++		wlog(w, "10. no boot-done from the DSP in 3 s; stopping the A7");
++		ca7_off(w);
++		ret = -ETIMEDOUT;
++	}
++out:
++	release_firmware(fs);
++	release_firmware(fd);
++	release_firmware(fi);
++	return ret;
++}
++
++/* ---- step 2: playback through the firmware (abox_rdma.c / abox.c) ---------- */
++
++/* one IPC to the DSP (abox_start_ipc_transaction_atomic): message into SRAM,
++ * tx_ack = 1, software interrupt hw_irq = ipcid on the ABOX GIC, then the
++ * DSP clears tx_ack when it has taken the message */
++static int ipc_send(struct wabox *w, struct abox_msg *m, bool sync, const char *what)
++{
++	int i;
++
++	memcpy_toio(w->sram + IPC_TX, m, sizeof(*m));
++	writel(1, w->sram + IPC_TX_ACK);
++	writel((1 << 16) | (m->ipcid & 0xf), w->gicd + GICD_SGIR);
++	for (i = 0; i < 2000 && readl(w->sram + IPC_TX_ACK); i++)
++		udelay(1);
++	wlog(w, "   ipc %-14s (id %d type %d p %d %d %d): %s after %d us", what, m->ipcid,
++	     m->type, m->p[0], m->p[1], m->p[2],
++	     readl(w->sram + IPC_TX_ACK) ? "NOT TAKEN" : "taken", i);
++	return readl(w->sram + IPC_TX_ACK) && sync ? -EIO : 0;
++}
++
++static int pcm_ipc(struct wabox *w, int type, int a, int b, int c, bool sync, const char *what)
++{
++	struct abox_msg m = { .ipcid = IPC_PCMPLAYBACK, .task_id = 0, .type = type,
++			      .p = { 0 /* channel_id = RDMA0 */, a, b, c } };
++
++	return ipc_send(w, &m, sync, what);
++}
++
++static int config_ipc(struct wabox *w, int type, int a, int b, const char *what)
++{
++	struct abox_msg m = { .ipcid = IPC_ABOX_CONFIG, .type = type, .p = { a, b } };
++
++	return ipc_send(w, &m, true, what);
++}
++
++static void cap_pull(struct wabox *w);
++
++/* messages from the DSP while playing (PCM_PLTDAI_POINTER per period) */
++static void poll_rx(struct wabox *w)
++{
++	u32 m[6];
++	int i;
++
++	cap_pull(w);
++
++	gic_ack(w);
++	if (!readl(w->sram + IPC_RX_ACK))
++		return;
++	for (i = 0; i < 6; i++)
++		m[i] = readl(w->sram + IPC_RX + 4 * i);
++	writel(0, w->sram + IPC_RX_ACK);
++	if (m[0] == IPC_SYSTEM && m[2] == 0x10)		/* ABOX_REPORT_LOG */
++		w->log_iova = m[4];
++	if (m[0] == IPC_SYSTEM && m[2] == 0x20 && w->ndump < 16) {	/* ABOX_REPORT_DUMP */
++		char name[24];
++
++		memcpy_fromio(name, w->sram + IPC_RX + 24, sizeof(name) - 1);
++		name[sizeof(name) - 1] = 0;
++		w->dump_iova[w->ndump] = m[4];
++		w->dump_size[w->ndump] = m[5];
++		strscpy(w->dump_name[w->ndump], name, sizeof(w->dump_name[0]));
++		w->ndump++;
++	}
++	if (m[0] == IPC_SYSTEM && m[2] == ABOX_CHANGE_GEAR) {
++		/* abox_change_cpu_gear -> abox_notify_cpu_gear: Samsung always
++		 * answers with ABOX_CHANGED_GEAR (new A7 clock in Hz + time).
++		 * We keep the clock as the bootloader set it (PLL / 3). */
++		struct abox_msg r = { .ipcid = IPC_SYSTEM, .type = ABOX_CHANGED_GEAR };
++		u64 ns = ktime_get_ns();
++
++		r.p[0] = 393216000;
++		r.p[1] = (s32)div_u64(ns, NSEC_PER_SEC);
++		r.p[2] = (s32)(ns % NSEC_PER_SEC);
++		wlog(w, "   DSP asks for cpu gear %u (id %x): answering CHANGED_GEAR", m[3], m[4]);
++		ipc_send(w, &r, false, "CHANGED_GEAR");
++		w->gear_replies++;
++		return;
++	}
++	if (m[0] == IPC_PCMPLAYBACK && m[2] == PCM_PLTDAI_POINTER) {
++		w->periods++;
++		if (w->periods > 3 && w->periods % 24)
++			return;
++	}
++	wlog(w, "   t=%lld ms DSP: ipc %u task %d type %u p %08x %08x %08x (periods %d)",
++	     ktime_ms_delta(ktime_get(), w->t0), m[0], m[1], m[2], m[3], m[4], m[5], w->periods);
++}
++
++static void sleep_poll(struct wabox *w, int ms)
++{
++	ktime_t end = ktime_add_ms(ktime_get(), ms);
++
++	while (ktime_before(ktime_get(), end)) {
++		poll_rx(w);
++		usleep_range(1000, 1500);
++	}
++}
++
++/* RDMA read position in the ring, exactly as Samsung's abox_rdma_pointer() */
++static u32 rdma_pos(struct wabox *w)
++{
++	u32 status = readl(w->sfr + RDMA0 + RDMA_STATUS);
++	s32 offset = ((status >> 16) & 0x1fff) << 4, count = status & 0x1fff;
++	s32 bytes = BUF_BYTES;
++
++	if (!(status & BIT(31)))
++		return w->hw_last;
++	while ((offset % PERIOD_BYTES) && bytes >= 0) {
++		bytes -= PERIOD_BYTES;
++		if ((bytes & offset) == offset)
++			offset = bytes;
++	}
++	return (offset + count) % BUF_BYTES;
++}
++
++/* how much has been played: from the RDMA position while it moves (build
++ * 1532: it moves when the codec drives the I2S clocks), else from the clock */
++static u64 played(struct wabox *w)
++{
++	u32 pos, d;
++
++	if (!w->running)
++		return 0;
++	if (!w->hw_stalled) {
++		pos = rdma_pos(w);
++		d = (pos - w->hw_last) % BUF_BYTES;
++		if (d) {
++			w->hw_total += d;
++			w->hw_last = pos;
++			w->hw_moved = ktime_get();
++		} else if (ktime_ms_delta(ktime_get(), w->hw_moved) > 300) {
++			w->hw_stalled = true;
++			wlog(w, "   RDMA stopped moving at %llu bytes (t=%lld ms): pacing by the clock from now",
++			     w->hw_total, ktime_ms_delta(ktime_get(), w->t0));
++		}
++		if (!w->hw_stalled)
++			return w->hw_total;
++	}
++	return div_u64((u64)ktime_us_delta(ktime_get(), w->t0) * (48000 * 4), 1000000);
++}
++
++/* AP side of the path, as Samsung's ALSA driver does around the firmware:
++ * clocks (abox_uaif_hw_params: AUDIF 6.144 MHz, BCLK 1.536 MHz), UAIF0 I2S
++ * master to the codec, mixer route RDMA0 -> SPUS IN0 -> SIFS0 -> UAIF0 */
++static void path_setup(struct wabox *w)
++{
++	u32 v;
++
++	cmu_div(w, CMU_DIV_AUDIF, 0x1ff, 191);
++	cmu_div(w, CMU_DIV_UAIF0, 0x1f, 3);
++	/* gph0-5..7 are the same net as gph0-1..3 (codec bus) on this board:
++	 * never mux them (builds 1406-1423 did for the speaker test). */
++	v = readl(w->gpio + 0x0);
++	if (v & 0xfff00000) {
++		writel(v & ~0xfff00000, w->gpio + 0x0);
++		wlog(w, "    gph0-5..7 back to input: con %08x -> %08x", v, readl(w->gpio + 0x0));
++	}
++	if (w->port == 4) {
++		/* The MAX98506 is wired to gph3-0..3 (BCLK, LRCLK, SDO, SDI;
++		 * vendor name aud-cdma-bus), not gph0-5..7: function 2 */
++		v = readl(w->gpio + 0x40);
++		writel((v & ~0xffff) | 0x2222, w->gpio + 0x40);
++		wlog(w, "    SPEAKER PORT UAIF4 on gph3-0..3: con %08x -> %08x", v, readl(w->gpio + 0x40));
++	}
++	/* clock chain feeding the port (cmucal): PLL_AUD CON0 bit29 = stable,
++	 * DIV/MUX bit16 = busy, gate bit21 = clock on, bit28 = auto gating */
++	wlog(w, "    CLOCKS: pll con0 %08x (stable %d) audif div 1800 %08x port div %x %08x mux %x %08x gates %08x %08x",
++	     readl(w->cmu + CMU_PLL_CON0), !!(readl(w->cmu + CMU_PLL_CON0) & BIT(29)),
++	     readl(w->cmu + CMU_DIV_AUDIF), CMU_DIV_UAIF0, readl(w->cmu + CMU_DIV_UAIF0),
++	     CMU_MUX_UAIF0, readl(w->cmu + CMU_MUX_UAIF0),
++	     readl(w->cmu + (w->port ? 0x2034 : 0x2024)), readl(w->cmu + (w->port ? 0x20ac : 0x209c)));
++	/* MODE bit 2: 0 = ABOX master (CBS_CFS, Samsung's choice for UAIF0),
++	 * 1 = slave (CBM_CFM). In slave mode the UAIF clock mux takes the
++	 * BCLK pin (cmucal parent 1 = CLKIO_ABOX_UAIF0). */
++	/* build 2026-12-01-1830 FIX: CTRL0 bit 2 = 1 means ABOX is the clock MASTER.
++	 * Evidence: the vendor 4.4 kernel reads UAIF4 CTRL0 = 0x01000005 while
++	 * the S8 loudspeaker plays (dream2lte-mainline notes/loudspeaker.md,
++	 * GPL-2.0), and our own BCLK meter: bit2 = 0 never put out a clock
++	 * (builds 1412-1423). All earlier "master" tests were really slave. */
++	v = readl(w->sfr + ABOX_UAIF0_CTRL0) & ~(BIT(2) | BIT(1) | BIT(0));
++	writel(v | (w->slave ? 0 : BIT(2)), w->sfr + ABOX_UAIF0_CTRL0);
++	v = readl(w->cmu + CMU_MUX_UAIF0) & ~1;
++	/* build 1425: uaif_mux overrides the clock mux select (-1 = auto:
++	 * slave 1, master 0) to test whether the select is the other way round */
++	writel(v | (w->mux_force >= 0 ? w->mux_force : w->slave ? 1 : 0), w->cmu + CMU_MUX_UAIF0);
++	wlog(w, "    port clock mux select %d (%s)", readl(w->cmu + CMU_MUX_UAIF0) & 1,
++	     w->mux_force >= 0 ? "FORCED by uaif_mux" : "auto");
++	wlog(w, "    UAIF0 %s; cmu mux %08x div %08x gate 2024 %08x 209c %08x",
++	     w->slave ? "SLAVE (codec drives the clocks)" : "MASTER (ABOX drives the clocks)",
++	     readl(w->cmu + CMU_MUX_UAIF0), readl(w->cmu + CMU_DIV_UAIF0),
++	     readl(w->cmu + 0x2024), readl(w->cmu + 0x209c));
++	/* build 1620: abox.h ABOX_DYN_CLOCK_OFF (0x30, bits 30:0, reset
++	 * 0x7FFFFFFF). The S9 driver (abox_if.c set_tristate) disables the
++	 * clock gating of BCLK_UAIF0 before playing as master; 8895 has no
++	 * separate Q-channel register, so turn the dynamic clock-off bits off
++	 * while we play as master, and restore them at stop. */
++	if (!w->slave) {
++		w->dyn_saved = readl(w->sfr + ABOX_DYN_CLOCK_OFF);
++		writel(0, w->sfr + ABOX_DYN_CLOCK_OFF);
++		wlog(w, "    DYN_CLOCK_OFF %08x -> %08x (dynamic clock gating off for master mode)",
++		     w->dyn_saved, readl(w->sfr + ABOX_DYN_CLOCK_OFF));
++	}
++	/* build 1625: CMU_ABOX Q-channel of ABOX_TOP (cmucal-sfr.c
++	 * DMYQCH_CON_ABOX_TOP_QCH 0x3000: bit0 ENABLE, bit1 CLOCK_REQ). The
++	 * BCLK_UAIF0 gate sits in ABOX_TOP; with the Q-channel enabled and no
++	 * clock request the CMU may hold BCLK off (S9: QCHANNEL_DISABLE for
++	 * BCLK_UAIF0 in master mode). Log it and force CLOCK_REQ while master. */
++	wlog(w, "    CMU_ABOX controller option 0800 %08x, qch 3000 %08x 3004 %08x 300c %08x, mux 1004 %08x div 1800 %08x 1828 %08x",
++	     readl(w->cmu + 0x0800), readl(w->cmu + 0x3000), readl(w->cmu + 0x3004),
++	     readl(w->cmu + 0x300c), readl(w->cmu + 0x1004), readl(w->cmu + 0x1800),
++	     readl(w->cmu + 0x1828));
++	w->qch_saved = readl(w->cmu + 0x3000);
++	w->opt_saved = readl(w->cmu + 0x0800);
++	v = readl(w->sfr + ABOX_UAIF0_CTRL1);
++	v &= ~(GENMASK(28, 24) | BIT(23) | GENMASK(20, 18) | GENMASK(17, 12) |
++	       GENMASK(11, 6) | GENMASK(5, 0));
++	v |= FMT_S16_STEREO << 24 | (w->bclk_inv ? 0 : BIT(23)) | 15 << 12 | 1 << 18;
++	writel(v, w->sfr + ABOX_UAIF0_CTRL1);
++	/* SPUS IN0 = RDMA, OUT0 = SIFS0, ASRC0 on (mixer_paths.xml defaults) */
++	v = readl(w->sfr + ABOX_SPUS_CTRL0);
++	writel((v & ~0xf) | (1 << 1) | (w->asrc_off ? 0 : 1), w->sfr + ABOX_SPUS_CTRL0);
++	wlog(w, "    SPUS ASRC0 %s", w->asrc_off ? "OFF (bypass)" : "on");
++	v = readl(w->sfr + ABOX_SPUS_CTRL1);
++	writel((v & ~0x1f) | FMT_S16_STEREO, w->sfr + ABOX_SPUS_CTRL1);
++	/* ROUTE_CTRL0 UAIF_SPK(x) = bits 4x+3:4x, 1 = SIFS0 (abox.c uaif_spkx_texts) */
++	v = readl(w->sfr + ABOX_ROUTE_CTRL0) & ~(0xf | 0xf << 16);
++	writel(v | 1 << (4 * w->port), w->sfr + ABOX_ROUTE_CTRL0);
++	/* Samsung only flushes a mixer with nothing connected (abox_flush_mixp);
++	 * builds 1849-2120 set the MIXP flush bit while playing. Clear them. */
++	wlog(w, "    flush bits before: spus ctrl2 %08x ctrl3 %08x",
++	     readl(w->sfr + ABOX_SPUS_CTRL2), readl(w->sfr + ABOX_SPUS_CTRL3));
++	writel(readl(w->sfr + ABOX_SPUS_CTRL2) & ~BIT(0), w->sfr + ABOX_SPUS_CTRL2);
++	writel(readl(w->sfr + ABOX_SPUS_CTRL3) & ~0x7, w->sfr + ABOX_SPUS_CTRL3);
++	wlog(w, "11. path: uaif0 %08x %08x spus %08x %08x route %08x",
++	     readl(w->sfr + ABOX_UAIF0_CTRL0), readl(w->sfr + ABOX_UAIF0_CTRL1),
++	     readl(w->sfr + ABOX_SPUS_CTRL0), readl(w->sfr + ABOX_SPUS_CTRL1),
++	     readl(w->sfr + ABOX_ROUTE_CTRL0));
++}
++
++static void rdma_trace(struct wabox *w, const char *when)
++{
++	wlog(w, "   [%s] t=%lld ms rdma0 ctrl0 %08x status %08x buf %08x-%08x | uaif0 ctrl0 %08x status %08x | spus %08x mux %08x | written %llu",
++	     when, ktime_ms_delta(ktime_get(), w->t0), readl(w->sfr + RDMA0 + RDMA_CTRL0),
++	     readl(w->sfr + RDMA0 + RDMA_STATUS), readl(w->sfr + RDMA0 + RDMA_BUF_STR),
++	     readl(w->sfr + RDMA0 + RDMA_BUF_END), readl(w->sfr + ABOX_UAIF0_CTRL0),
++	     readl(w->sfr + ABOX_UAIF0_STATUS), readl(w->sfr + ABOX_SPUS_CTRL0),
++	     readl(w->cmu + CMU_MUX_UAIF0), w->written);
++}
++
++static void *iova_to_virt(struct wabox *w, u32 iova, u32 len)
++{
++	u32 off = iova - IOVA_DRAM_FIRMWARE;
++
++	if (iova < IOVA_DRAM_FIRMWARE || off >= DRAM_FW_CHUNKS * SZ_1M ||
++	    (off & (SZ_1M - 1)) + len > SZ_1M)
++		return NULL;
++	return w->fw[off >> 20] + (off & (SZ_1M - 1));
++}
++
++/* what the DSP reported: its own log text, and the peak level in each of
++ * its audio dump buffers (shows how far our sine got through the chain) */
++static void dsp_report(struct wabox *w)
++{
++	int i, lines = 0;
++
++	for (i = 0; i < w->ndump; i++) {
++		s16 *d = iova_to_virt(w, w->dump_iova[i], w->dump_size[i]);
++		int j, peak = 0, nz = 0;
++
++		if (!d)
++			continue;
++		for (j = 0; j < w->dump_size[i] / 2; j++) {
++			int a = abs(d[j]);
++
++			peak = max(peak, a);
++			nz += a != 0;
++		}
++		wlog(w, "   dump %d '%s' at %08x: peak %d, %d non-zero samples", i,
++		     w->dump_name[i], w->dump_iova[i], peak, nz);
++	}
++	if (w->log_iova) {
++		const char *t = iova_to_virt(w, w->log_iova, SZ_64K);
++		int k = 0, start = -1;
++
++		dev_info(w->dev, "DSP log at %08x: header %*ph\n", w->log_iova, 16, t);
++		for (k = 0; t && k < SZ_64K && lines < 150; k++) {
++			bool pr = t[k] >= 0x20 && t[k] < 0x7f;
++
++			if (pr && start < 0)
++				start = k;
++			if (!pr && start >= 0) {
++				if (k - start >= 6) {
++					dev_info(w->dev, "DSP| %.*s\n", min(k - start, 160), t + start);
++					lines++;
++				}
++				start = -1;
++			}
++		}
++		wlog(w, "   DSP log: %d lines in the kernel log (boot.log, 'DSP|')", lines);
++	}
++}
++
++/* do the I2S pins move? sample the gph0 data register */
++static void pin_sample(struct wabox *w)
++{
++	u32 prev = readl(w->gpio + 0x4), cur, changes[8] = { 0 };
++	int i, b;
++
++	for (i = 0; i < 20000; i++) {
++		cur = readl(w->gpio + 0x4);
++		for (b = 1; b <= 7; b++)
++			changes[b] += ((cur ^ prev) >> b) & 1;
++		prev = cur;
++	}
++	wlog(w, "   I2S pins gph0-1..4 (codec) toggles in 20000 reads: %u %u %u %u; gph0-5..7 (speaker): %u %u %u",
++	     changes[1], changes[2], changes[3], changes[4], changes[5], changes[6], changes[7]);
++}
++
++/* mid-play probe (build 1615): run while both clocks surely run. Samsung
++ * abox.h: UAIF STATUS bit0 = ERROR_OF_SPK (speaker FIFO error). Count how
++ * often it is set, try a write-1 clear, sample the pins again, and measure
++ * the RDMA rate over a fixed window. Compared between clean and robotic runs. */
++static void mid_probe(struct wabox *w)
++{
++	u32 set = 0, after = 0, st0, st1, p0, p1;
++	ktime_t t0;
++	s64 us;
++	int i;
++
++	st0 = readl(w->sfr + ABOX_UAIF0_STATUS);
++	for (i = 0; i < 20000; i++)
++		set += readl(w->sfr + ABOX_UAIF0_STATUS) & 1;
++	writel(1, w->sfr + ABOX_UAIF0_STATUS);
++	st1 = readl(w->sfr + ABOX_UAIF0_STATUS);
++	for (i = 0; i < 20000; i++)
++		after += readl(w->sfr + ABOX_UAIF0_STATUS) & 1;
++	wlog(w, "   MID uaif0 status %08x: ERROR_OF_SPK set in %u/20000 reads; after write-1 %08x, set in %u/20000",
++	     st0, set, st1, after);
++	pin_sample(w);
++	p0 = rdma_pos(w); t0 = ktime_get();
++	mdelay(20);
++	p1 = rdma_pos(w); us = ktime_us_delta(ktime_get(), t0);
++	wlog(w, "   MID rdma moved %u bytes in %lld us = %lld frames/s; underrun skips so far %u",
++	     (p1 - p0) % BUF_BYTES, us, us ? div_s64((s64)((p1 - p0) % BUF_BYTES) * 1000000 / 4, us) : 0, w->skips);
++}
++
++/* every ABOX SFR Samsung's regmap knows (abox.c abox_reg_defaults) plus
++ * RDMA0 and the ASRC0 registers the firmware touches; nothing else (the
++ * map has holes that abort, build 1833) */
++static const u16 sfr_list[] = {
++	0x0000, 0x0004, 0x0010, 0x0014, 0x0020, 0x0024, 0x0028, 0x0030, 0x0040,
++	0x0044, 0x0048, 0x0200, 0x0204, 0x0208, 0x020C, 0x0220, 0x0224, 0x0228,
++	0x022C, 0x0230, 0x0234, 0x0238, 0x023C, 0x0240, 0x0260, 0x0300, 0x0304,
++	0x0308, 0x030C, 0x0320, 0x0324, 0x0328, 0x032C, 0x0330, 0x0334, 0x0338,
++	0x033C, 0x0340, 0x0344, 0x0348, 0x0500, 0x0504, 0x050C, 0x0510, 0x0514,
++	0x051C, 0x0520, 0x0524, 0x052C, 0x0530, 0x0534, 0x053C, 0x0540, 0x0544,
++	0x054C, 0x0550, 0x0554,
++	0x1000, 0x1004, 0x1008, 0x100C, 0x1010, 0x1014, 0x1018, 0x101C, 0x1020,
++	0x1800, 0x1810, 0x1818,
++};
++
++static void sfr_dump(struct wabox *w, const char *when, bool diff)
++{
++	char line[200];
++	int i, n = 0, len = 0;
++
++	for (i = 0; i < ARRAY_SIZE(sfr_list); i++) {
++		u32 v = readl(w->sfr + sfr_list[i]);
++
++		if (diff && v == w->snap[i])
++			continue;
++		w->snap[i] = v;
++		len += scnprintf(line + len, sizeof(line) - len, " %04x=%08x", sfr_list[i], v);
++		if (++n % 6 == 0) {
++			wlog(w, "    sfr %s:%s", when, line);
++			len = 0;
++		}
++	}
++	if (len)
++		wlog(w, "    sfr %s:%s", when, line);
++	if (diff && !n)
++		wlog(w, "    sfr %s: nothing changed", when);
++}
++
++static int cap_ipc(struct wabox *w, int type, int a, int b, int c, bool sync, const char *what)
++{
++	struct abox_msg m = { .ipcid = IPC_PCMCAPTURE, .task_id = 1, .type = type,
++			      .p = { 1 /* channel_id = WDMA1 */, a, b, c } };
++
++	return ipc_send(w, &m, sync, what);
++}
++
++/* WDMA1 write position, same rule as abox_wdma_pointer() */
++static u32 wdma_pos(struct wabox *w)
++{
++	u32 st = readl(w->sfr + WDMA1 + 0x20);
++	u32 off = ((st >> 16) & 0x1fff) << 4, cnt = st & 0x1fff;
++
++	if (!(st & BIT(31)))
++		return w->clast;
++	return (round_down(off, PERIOD_BYTES) + cnt) % BUF_BYTES;
++}
++
++/* copy what the WDMA wrote since last time into the capture store */
++static void cap_pull(struct wabox *w)
++{
++	u32 pos, n, first;
++
++	if (!w->capturing)
++		return;
++	pos = wdma_pos(w) & ~3u;
++	n = (pos - w->clast) % BUF_BYTES;
++	if (!n)
++		return;
++	w->cmoves++;
++	if (w->clen + n > CAP_STORE)
++		n = CAP_STORE - w->clen;
++	first = min_t(u32, n, BUF_BYTES - w->clast);
++	memcpy(w->cstore + w->clen, w->cbuf + w->clast, first);
++	if (n > first)
++		memcpy(w->cstore + w->clen + first, w->cbuf, n - first);
++	w->clen += n;
++	w->clast = pos;
++}
++
++static void cap_setup(struct wabox *w)
++{
++	u32 v;
++	int ret;
++
++	w->clen = 0;
++	w->clast = 0;
++	w->cmoves = 0;
++	w->capturing = false;
++	memset(w->cbuf, 0, BUF_BYTES);
++	/* ROUTE_CTRL1 NSRC0 (bits 3:0) = 8 = UAIF0 (nsrcx_texts) */
++	v = readl(w->sfr + ABOX_ROUTE_CTRL1);
++	writel((v & ~0xf) | 8, w->sfr + ABOX_ROUTE_CTRL1);
++	/* SPUM_CTRL0 NSRC0: bit4 ASRC (same setting as playback), bit7 OUT =
++	 * 0 = WDMA (sifmx_texts) */
++	v = readl(w->sfr + ABOX_SPUM_CTRL0) & ~(BIT(7) | BIT(4));
++	writel(v | (w->asrc_off ? 0 : BIT(4)), w->sfr + ABOX_SPUM_CTRL0);
++	writel(BIT(0), w->sfr + ABOX_SPUM_CTRL3);	/* SIFM0 flush */
++	ret = cap_ipc(w, PCM_PLTDAI_OPEN, 0, 0, 0, true, "CAPTURE OPEN");
++	if (!ret)
++		ret = cap_ipc(w, PCM_SET_BUFFER, IOVA_WDMA_BUFFER1, PERIOD_BYTES,
++			      BUF_BYTES / PERIOD_BYTES, true, "CAPTURE SET_BUFFER");
++	if (!ret)
++		ret = cap_ipc(w, PCM_PLTDAI_HW_PARAMS, 48000, 16, 2, true, "CAPTURE HW_PARAMS");
++	if (!ret)
++		ret = cap_ipc(w, PCM_PLTDAI_PREPARE, 0, 0, 0, true, "CAPTURE PREPARE");
++	wlog(w, "   capture path: route1 %08x spum0 %08x, ipc %d", readl(w->sfr + ABOX_ROUTE_CTRL1),
++	     readl(w->sfr + ABOX_SPUM_CTRL0), ret);
++}
++
++static void cap_start(struct wabox *w)
++{
++	writel(readl(w->sfr + ABOX_UAIF0_CTRL0) | BIT(1), w->sfr + ABOX_UAIF0_CTRL0);	/* MIC_ENABLE */
++	cap_ipc(w, PCM_PLTDAI_TRIGGER, 1, 0, 0, false, "CAPTURE TRIGGER start");
++	w->capturing = true;
++}
++
++static void cap_stop(struct wabox *w)
++{
++	cap_pull(w);
++	w->capturing = false;
++	wlog(w, "   capture: %u bytes in store, WDMA moved %u times, wdma1 ctrl %08x status %08x buf %08x-%08x",
++	     w->clen, w->cmoves, readl(w->sfr + WDMA1), readl(w->sfr + WDMA1 + 0x20),
++	     readl(w->sfr + WDMA1 + 0x8), readl(w->sfr + WDMA1 + 0xc));
++	cap_ipc(w, PCM_PLTDAI_TRIGGER, 0, 0, 0, false, "CAPTURE TRIGGER stop");
++	sleep_poll(w, 3);
++	writel(readl(w->sfr + ABOX_UAIF0_CTRL0) & ~BIT(1), w->sfr + ABOX_UAIF0_CTRL0);
++	cap_ipc(w, PCM_PLTDAI_HW_FREE, 0, 0, 0, true, "CAPTURE HW_FREE");
++	cap_ipc(w, PCM_PLTDAI_CLOSE, 0, 0, 0, true, "CAPTURE CLOSE");
++}
++
++/* build 1630: ABOX as I2S master (Samsung's S8 setup: dream_madera.c
++ * I2S|NB_NF|CBS_CFS). Earlier master tests: RDMA stops at 72 bytes = UAIF0
++ * never pulls = no BCLK. Every register below is from the S8 (S5E8895)
++ * cmucal-sfr.c / abox.h; each step is kept only while it is needed and
++ * everything is restored at stop. After each step: does the RDMA move? */
++static bool rdma_moves(struct wabox *w)
++{
++	u32 a = readl(w->sfr + RDMA0 + RDMA_STATUS), b;
++
++	sleep_poll(w, 8);
++	b = readl(w->sfr + RDMA0 + RDMA_STATUS);
++	return a != b;
++}
++
++static void cmu_clr_auto(struct wabox *w, u32 off)
++{
++	u32 v = readl(w->cmu + off);
++
++	writel(v & ~BIT(28), w->cmu + off);	/* ENABLE_AUTOMATIC_CLKGATING off */
++}
++
++static void __maybe_unused master_bringup(struct wabox *w)
++{
++	int step;
++
++	w->master_ok = false;
++	for (step = 0; step <= 4; step++) {
++		switch (step) {
++		case 0:		/* as configured (DYN_CLOCK_OFF already 0) */
++			break;
++		case 1:		/* DMYQCH_CON_ABOX_TOP_QCH: ENABLE off, CLOCK_REQ on */
++			writel((w->qch_saved & ~BIT(0)) | BIT(1), w->cmu + 0x3000);
++			break;
++		case 2:		/* ABOX_CMU_CONTROLLER_OPTION: bit28 auto clock gating,
++				 * bit29 power management off for CMU_ABOX */
++			writel(w->opt_saved & ~(BIT(28) | BIT(29)), w->cmu + 0x0800);
++			break;
++		case 3:		/* auto gating off on the BCLK path nodes: DIV AUDIF,
++				 * DIV UAIF0, MUX UAIF0, gate BCLK_UAIF0, gate RSTnSYNC
++				 * UAIF0; gates forced manual + on (bits 20, 21) */
++			cmu_clr_auto(w, 0x1800);
++			cmu_clr_auto(w, 0x1828);
++			cmu_clr_auto(w, 0x1004);
++			writel((readl(w->cmu + 0x2024) & ~BIT(28)) | BIT(20) | BIT(21), w->cmu + 0x2024);
++			writel((readl(w->cmu + 0x209c) & ~BIT(28)) | BIT(20) | BIT(21), w->cmu + 0x209c);
++			break;
++		case 4:		/* re-arm UAIF0 now that its clock path is open */
++			writel(readl(w->sfr + ABOX_UAIF0_CTRL0) & ~BIT(0), w->sfr + ABOX_UAIF0_CTRL0);
++			udelay(50);
++			writel(readl(w->sfr + ABOX_UAIF0_CTRL0) | BIT(0), w->sfr + ABOX_UAIF0_CTRL0);
++			break;
++		}
++		if (rdma_moves(w)) {
++			w->master_ok = true;
++			wlog(w, "   MASTER step %d: RDMA MOVES (ABOX clocks running). cmu 0800 %08x 3000 %08x 1004 %08x 1800 %08x 1828 %08x 2024 %08x 209c %08x",
++			     step, readl(w->cmu + 0x800), readl(w->cmu + 0x3000), readl(w->cmu + 0x1004),
++			     readl(w->cmu + 0x1800), readl(w->cmu + 0x1828), readl(w->cmu + 0x2024),
++			     readl(w->cmu + 0x209c));
++			return;
++		}
++		wlog(w, "   MASTER step %d: RDMA still stopped (status %08x). cmu 0800 %08x 3000 %08x 1004 %08x 1800 %08x 1828 %08x 2024 %08x 209c %08x",
++		     step, readl(w->sfr + RDMA0 + RDMA_STATUS), readl(w->cmu + 0x800), readl(w->cmu + 0x3000),
++		     readl(w->cmu + 0x1004), readl(w->cmu + 0x1800), readl(w->cmu + 0x1828),
++		     readl(w->cmu + 0x2024), readl(w->cmu + 0x209c));
++	}
++	wlog(w, "   MASTER: no step made the ABOX send clocks");
++}
++
++static void play_start(struct wabox *w)
++{
++	writel(1, w->sfr + ABOX_SYSPOWER_CTRL);		/* request_dram_on */
++	w->t0 = ktime_get();
++	sfr_dump(w, "before trigger", false);
++	pcm_ipc(w, PCM_PLTDAI_TRIGGER, 1, 0, 0, false, "TRIGGER start");
++	writel(readl(w->sfr + ABOX_UAIF0_CTRL0) | BIT(0), w->sfr + ABOX_UAIF0_CTRL0);
++	if (!w->port)
++		cap_start(w);
++	w->hw_total = 0;
++	w->hw_last = 0;
++	w->hw_stalled = false;
++	w->hw_moved = w->t0;
++	w->running = true;
++	sleep_poll(w, 5);
++	/* master_bringup (1625-1630 CMU sweep) dropped: the mode bit was inverted */
++	rdma_trace(w, "started");
++	sfr_dump(w, "changed after trigger", true);
++	pin_sample(w);
++}
++
++static void play_stop(struct wabox *w)
++{
++	rdma_trace(w, "before stop");
++	{
++		s64 ms = ktime_ms_delta(ktime_get(), w->t0);
++
++		wlog(w, "   RDMA consumed %llu bytes in %lld ms = %llu frames/s (%s), underrun skips %u", w->hw_total, ms,
++		     ms ? div_u64(w->hw_total * 1000 / 4, ms) : 0,
++		     w->hw_stalled ? "it stalled" : "kept moving", w->skips);
++	}
++	sfr_dump(w, "changed while playing", true);
++	if (!w->port)
++		cap_stop(w);
++	pcm_ipc(w, PCM_PLTDAI_TRIGGER, 0, 0, 0, false, "TRIGGER stop");
++	sleep_poll(w, 5);
++	if (!w->slave && w->dyn_saved) {
++		writel(w->dyn_saved, w->sfr + ABOX_DYN_CLOCK_OFF);
++		w->dyn_saved = 0;
++	}
++	writel(w->qch_saved, w->cmu + 0x3000);
++	writel(w->opt_saved, w->cmu + 0x0800);
++	writel(readl(w->sfr + ABOX_UAIF0_CTRL0) & ~BIT(0), w->sfr + ABOX_UAIF0_CTRL0);
++	pcm_ipc(w, PCM_PLTDAI_HW_FREE, 0, 0, 0, true, "HW_FREE");
++	pcm_ipc(w, PCM_PLTDAI_CLOSE, 0, 0, 0, true, "CLOSE");
++	writel(0, w->sfr + ABOX_SYSPOWER_CTRL);
++	w->running = false;
++	wlog(w, "stopped after %lld ms, %llu bytes, %d period messages, %d gear answers (%s)",
++	     ktime_ms_delta(ktime_get(), w->t0), w->written, w->periods, w->gear_replies,
++	     w->port ? "UAIF4 speaker port, ABOX master" : w->slave ? "UAIF0 slave" : "UAIF0 master");
++	dsp_report(w);
++}
++
++static int wabox_open(struct inode *ino, struct file *f)
++{
++	struct wabox *w = container_of(f->private_data, struct wabox, misc);
++	int ret = 0;
++
++	if (!(f->f_mode & FMODE_WRITE))
++		return 0;	/* read-only open: just the capture of the last run */
++	mutex_lock(&w->lock);
++	w->loglen = 0;
++	w->log[0] = 0;
++	if (!w->booted) {
++		w->boot_err = wabox_boot(w);
++		if (!w->boot_err) {
++			/* abox_restore_data after boot: output rates 48 kHz,
++			 * mixer format 16 bit stereo */
++			struct abox_msg r = { .ipcid = IPC_SYSTEM, .type = ABOX_RESUME };
++			int i;
++
++			/* abox_boot_done_work_func: abox_cpu_pm_ipc(resume) first,
++			 * then abox_restore_data (rates, RDMA synchronizers) */
++			ipc_send(w, &r, true, "SYSTEM RESUME");
++			sleep_poll(w, 2);
++			for (i = SET_MIXER_SAMPLE_RATE; i <= SET_INMUX4_SAMPLE_RATE; i++)
++				config_ipc(w, i, 48000, 0, "SET_RATE");
++			for (i = 0; i < 8; i++) {
++				struct abox_msg sy = { .ipcid = IPC_PCMPLAYBACK, .task_id = 0,
++						       .type = PCM_SYNCHRONIZE, .p = { i, 0 } };
++
++				ipc_send(w, &sy, true, "SYNCHRONIZE");
++			}
++			config_ipc(w, SET_MIXER_FORMAT, 16, 2, "SET_MIXER_FORMAT");
++			sleep_poll(w, 2);
++			writel(0, w->sfr + ABOX_SYSPOWER_CTRL);	/* boot_done_work */
++		}
++	} else {
++		wlog(w, "DSP already running (version %08x)", w->version);
++	}
++	if (!w->booted) {
++		ret = -EIO;
++		goto out;
++	}
++	path_setup(w);
++	w->periods = 0;
++	w->gear_replies = 0;
++	w->traces = 0;
++	w->written = 0;
++	w->skips = 0;
++	w->t0 = ktime_get();
++	memset(w->buf, 0, BUF_BYTES);
++	sleep_poll(w, 3);	/* take any pending DSP message first */
++	ret = pcm_ipc(w, PCM_PLTDAI_OPEN, 0, 0, 0, true, "OPEN");
++	if (!ret)
++		ret = pcm_ipc(w, PCM_SET_BUFFER, IOVA_RDMA_BUFFER0, PERIOD_BYTES,
++			      BUF_BYTES / PERIOD_BYTES, true, "SET_BUFFER");
++	if (!ret)
++		ret = pcm_ipc(w, PCM_PLTDAI_HW_PARAMS, 48000, 16, 2, true, "HW_PARAMS");
++	if (!ret)
++		ret = pcm_ipc(w, PCM_PLTDAI_PREPARE, 0, 0, 0, true, "PREPARE");
++	if (!ret && !w->port)
++		cap_setup(w);
++	sleep_poll(w, 2);
++	if (ret)
++		wlog(w, "the DSP did not take a message: %d", ret);
++out:
++	mutex_unlock(&w->lock);
++	return 0;	/* userspace logs the result either way */
++}
++
++static ssize_t wabox_write(struct file *f, const char __user *ubuf, size_t len, loff_t *pos)
++{
++	struct wabox *w = container_of(f->private_data, struct wabox, misc);
++	size_t done = 0;
++	u8 *tmp;
++
++	if (!w->booted)
++		return len;
++	tmp = kmalloc(PERIOD_BYTES, GFP_KERNEL);
++	if (!tmp)
++		return -ENOMEM;
++	mutex_lock(&w->lock);
++	len &= ~(size_t)3;
++	while (done < len) {
++		size_t c = min(len - done, (size_t)PERIOD_BYTES), at;
++
++		if (w->running) {
++			while (w->written + c > played(w) + BUF_BYTES - 2 * PERIOD_BYTES) {
++				poll_rx(w);
++				usleep_range(1000, 1500);
++			}
++			if (played(w) > w->written) {
++				w->skips++;
++				w->written = round_up(played(w) + PERIOD_BYTES, 4);
++			}
++			if (w->traces < 8 && w->written >= (u64)(w->traces + 1) * 40000) {
++				w->traces++, rdma_trace(w, "playing");
++				if (w->traces == 3)
++					mid_probe(w);
++			}
++		}
++		if (copy_from_user(tmp, ubuf + done, c))
++			break;
++		at = w->written % BUF_BYTES;
++		if (at + c > BUF_BYTES) {
++			memcpy(w->buf + at, tmp, BUF_BYTES - at);
++			memcpy(w->buf, tmp + BUF_BYTES - at, c - (BUF_BYTES - at));
++		} else {
++			memcpy(w->buf + at, tmp, c);
++		}
++		w->written += c;
++		done += c;
++		if (!w->running && w->written >= BUF_BYTES / 2)
++			play_start(w);
++	}
++	mutex_unlock(&w->lock);
++	kfree(tmp);
++	return done ? done : -EFAULT;
++}
++
++static int wabox_release(struct inode *ino, struct file *f)
++{
++	struct wabox *w = container_of(f->private_data, struct wabox, misc);
++
++	if (!(f->f_mode & FMODE_WRITE))
++		return 0;
++	mutex_lock(&w->lock);
++	if (w->booted) {
++		if (!w->running && w->written)
++			play_start(w);
++		if (w->running) {
++			u64 end = w->written;
++
++			/* silence behind the sound, then wait until it has played */
++			while (played(w) < end + PERIOD_BYTES) {
++				if (w->written < played(w) + BUF_BYTES - 2 * PERIOD_BYTES) {
++					size_t at = w->written % BUF_BYTES;
++
++					memset(w->buf + at, 0, min_t(size_t, PERIOD_BYTES, BUF_BYTES - at));
++					w->written += min_t(size_t, PERIOD_BYTES, BUF_BYTES - at);
++				}
++				poll_rx(w);
++				usleep_range(1000, 1500);
++			}
++			play_stop(w);
++		}
++	}
++	mutex_unlock(&w->lock);
++	return 0;
++}
++
++/* read() returns the loopback capture of the last playback (S16LE stereo) */
++static ssize_t wabox_read(struct file *f, char __user *ubuf, size_t len, loff_t *pos)
++{
++	struct wabox *w = container_of(f->private_data, struct wabox, misc);
++	ssize_t n;
++
++	mutex_lock(&w->lock);
++	if (*pos >= w->clen) {
++		mutex_unlock(&w->lock);
++		return 0;
++	}
++	n = min_t(size_t, len, w->clen - *pos);
++	if (copy_to_user(ubuf, w->cstore + *pos, n))
++		n = -EFAULT;
++	else
++		*pos += n;
++	mutex_unlock(&w->lock);
++	return n;
++}
++
++static const struct file_operations wabox_fops = {
++	.owner = THIS_MODULE,
++	.read = wabox_read,
++	.open = wabox_open,
++	.write = wabox_write,
++	.release = wabox_release,
++	.llseek = noop_llseek,
++};
++
++static struct wabox *dev_to_wabox(struct device *dev)
++{
++	struct miscdevice *m = dev_get_drvdata(dev);
++
++	return container_of(m, struct wabox, misc);
++}
++
++static ssize_t log_show(struct device *dev, struct device_attribute *a, char *buf)
++{
++	return sysfs_emit(buf, "%s", dev_to_wabox(dev)->log);
++}
++static DEVICE_ATTR_RO(log);
++
++static ssize_t regs_show(struct device *dev, struct device_attribute *a, char *buf)
++{
++	struct wabox *w = dev_to_wabox(dev);
++
++	if (!w->powered)
++		return sysfs_emit(buf, "abox is off\n");
++	mutex_lock(&w->lock);
++	dump_state(w, "on request");
++	mutex_unlock(&w->lock);
++	return sysfs_emit(buf, "%s", w->log);
++}
++static DEVICE_ATTR_RO(regs);
++
++static ssize_t uaif_slave_show(struct device *dev, struct device_attribute *a, char *buf)
++{
++	return sysfs_emit(buf, "%d\n", dev_to_wabox(dev)->slave);
++}
++static ssize_t uaif_slave_store(struct device *dev, struct device_attribute *a,
++				const char *buf, size_t n)
++{
++	struct wabox *w = dev_to_wabox(dev);
++	bool v;
++
++	if (kstrtobool(buf, &v))
++		return -EINVAL;
++	mutex_lock(&w->lock);
++	w->slave = v;
++	mutex_unlock(&w->lock);
++	return n;
++}
++static DEVICE_ATTR_RW(uaif_slave);
++
++static ssize_t uaif_port_show(struct device *dev, struct device_attribute *a, char *buf)
++{
++	return sysfs_emit(buf, "%d\n", dev_to_wabox(dev)->port);
++}
++static ssize_t uaif_port_store(struct device *dev, struct device_attribute *a,
++			       const char *buf, size_t n)
++{
++	struct wabox *w = dev_to_wabox(dev);
++	int v;
++
++	if (kstrtoint(buf, 0, &v) || (v != 0 && v != 4))
++		return -EINVAL;
++	mutex_lock(&w->lock);
++	w->port = v;
++	mutex_unlock(&w->lock);
++	return n;
++}
++static DEVICE_ATTR_RW(uaif_port);
++
++static ssize_t uaif_mux_show(struct device *dev, struct device_attribute *a, char *buf)
++{
++	return sysfs_emit(buf, "%d\n", dev_to_wabox(dev)->mux_force);
++}
++static ssize_t uaif_mux_store(struct device *dev, struct device_attribute *a,
++			      const char *buf, size_t n)
++{
++	struct wabox *w = dev_to_wabox(dev);
++	int v;
++
++	if (kstrtoint(buf, 0, &v) || v < -1 || v > 1)
++		return -EINVAL;
++	mutex_lock(&w->lock);
++	w->mux_force = v;
++	mutex_unlock(&w->lock);
++	return n;
++}
++static DEVICE_ATTR_RW(uaif_mux);
++
++/*
++ * codec_mclk (build 1418, measurement): put the ABOX AUDIF clock out on
++ * gph0-0 (pinctrl aud_codec_mclk, function 2) through the CMU gate
++ * DFTMUX_ABOX AUD_CODEC_MCLK (cmucal-sfr.c 0x2004, bit21 CG_VAL, bit20
++ * MANUAL). "1" = on, "0" = restore the saved pin/gate values.
++ */
++static u32 mclk_con_saved, mclk_gate_saved;
++static bool mclk_on;
++static ssize_t codec_mclk_store(struct device *dev, struct device_attribute *a,
++				const char *buf, size_t n)
++{
++	struct wabox *w = dev_to_wabox(dev);
++	bool v;
++
++	if (kstrtobool(buf, &v))
++		return -EINVAL;
++	mutex_lock(&w->lock);
++	if (v && !mclk_on) {
++		mclk_con_saved = readl(w->gpio + 0x0);
++		mclk_gate_saved = readl(w->cmu + 0x2004);
++		writel((mclk_gate_saved & ~BIT(28)) | BIT(20) | BIT(21), w->cmu + 0x2004);
++		writel((mclk_con_saved & ~0xf) | 0x2, w->gpio + 0x0);
++		mclk_on = true;
++	} else if (!v && mclk_on) {
++		writel(mclk_con_saved, w->gpio + 0x0);
++		writel(mclk_gate_saved, w->cmu + 0x2004);
++		mclk_on = false;
++	}
++	dev_info(dev, "codec_mclk %d: gph0 con %08x (was %08x), gate 2004 %08x (was %08x), audif div 1800 %08x, pll %08x\n",
++		 v, readl(w->gpio + 0x0), mclk_con_saved, readl(w->cmu + 0x2004), mclk_gate_saved,
++		 readl(w->cmu + CMU_DIV_AUDIF), readl(w->cmu + CMU_PLL_CON0));
++	mutex_unlock(&w->lock);
++	return n;
++}
++static ssize_t codec_mclk_show(struct device *dev, struct device_attribute *a, char *buf)
++{
++	struct wabox *w = dev_to_wabox(dev);
++
++	return sysfs_emit(buf, "%d con %08x gate %08x audif %08x\n", mclk_on, readl(w->gpio + 0x0),
++			  readl(w->cmu + 0x2004), readl(w->cmu + CMU_DIV_AUDIF));
++}
++static DEVICE_ATTR_RW(codec_mclk);
++
++static ssize_t master_ok_show(struct device *dev, struct device_attribute *a, char *buf)
++{
++	return sysfs_emit(buf, "%d\n", dev_to_wabox(dev)->master_ok);
++}
++static DEVICE_ATTR_RO(master_ok);
++
++static ssize_t asrc_off_show(struct device *dev, struct device_attribute *a, char *buf)
++{
++	return sysfs_emit(buf, "%d\n", dev_to_wabox(dev)->asrc_off);
++}
++static ssize_t asrc_off_store(struct device *dev, struct device_attribute *a,
++			      const char *buf, size_t n)
++{
++	struct wabox *w = dev_to_wabox(dev);
++	bool v;
++
++	if (kstrtobool(buf, &v))
++		return -EINVAL;
++	mutex_lock(&w->lock);
++	w->asrc_off = v;
++	mutex_unlock(&w->lock);
++	return n;
++}
++static DEVICE_ATTR_RW(asrc_off);
++
++static ssize_t bclk_inv_show(struct device *dev, struct device_attribute *a, char *buf)
++{
++	return sysfs_emit(buf, "%d\n", dev_to_wabox(dev)->bclk_inv);
++}
++static ssize_t bclk_inv_store(struct device *dev, struct device_attribute *a,
++			      const char *buf, size_t n)
++{
++	struct wabox *w = dev_to_wabox(dev);
++	bool v;
++
++	if (kstrtobool(buf, &v))
++		return -EINVAL;
++	mutex_lock(&w->lock);
++	w->bclk_inv = v;
++	mutex_unlock(&w->lock);
++	return n;
++}
++static DEVICE_ATTR_RW(bclk_inv);
++
++static struct attribute *wabox_attrs[] = {
++	&dev_attr_uaif_slave.attr,
++	&dev_attr_uaif_port.attr,
++	&dev_attr_uaif_mux.attr,
++	&dev_attr_codec_mclk.attr,
++	&dev_attr_master_ok.attr,
++	&dev_attr_asrc_off.attr,
++	&dev_attr_bclk_inv.attr,
++	&dev_attr_log.attr,
++	&dev_attr_regs.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(wabox);
++
++static int wabox_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct wabox *w;
++	int i, ret;
++
++	w = devm_kzalloc(dev, sizeof(*w), GFP_KERNEL);
++	if (!w)
++		return -ENOMEM;
++	w->dev = dev;
++	mutex_init(&w->lock);
++	w->mux_force = -1;
++	w->sfr = devm_platform_ioremap_resource_byname(pdev, "sfr");
++	w->cmu = devm_platform_ioremap_resource_byname(pdev, "cmu");
++	w->gpio = devm_platform_ioremap_resource_byname(pdev, "gpio");
++	w->smmu = devm_platform_ioremap_resource_byname(pdev, "sysmmu");
++	w->sram = devm_platform_ioremap_resource_byname(pdev, "sram");
++	w->sysreg = devm_platform_ioremap_resource_byname(pdev, "sysreg");
++	w->gicd = devm_platform_ioremap_resource_byname(pdev, "gicd");
++	w->gicc = devm_platform_ioremap_resource_byname(pdev, "gicc");
++	if (IS_ERR(w->sfr) || IS_ERR(w->cmu) || IS_ERR(w->gpio) || IS_ERR(w->smmu) ||
++	    IS_ERR(w->sram) || IS_ERR(w->sysreg) || IS_ERR(w->gicd) || IS_ERR(w->gicc))
++		return -ENOMEM;
++	w->pmu = syscon_regmap_lookup_by_compatible("samsung,exynos8895-pmu");
++	if (IS_ERR(w->pmu))
++		return PTR_ERR(w->pmu);
++	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
++	if (ret)
++		return ret;
++	w->buf = dmam_alloc_coherent(dev, BUF_BYTES, &w->dma, GFP_KERNEL);
++	w->cbuf = dmam_alloc_coherent(dev, BUF_BYTES, &w->cdma, GFP_KERNEL);
++	w->cstore = devm_kzalloc(dev, CAP_STORE, GFP_KERNEL);
++	if (!w->cbuf || !w->cstore)
++		return -ENOMEM;
++	w->pt = dmam_alloc_coherent(dev, 16384 + LV2_TABLES * 1024, &w->pt_dma, GFP_KERNEL);
++	w->iva = dmam_alloc_coherent(dev, IVA_FW_SIZE, &w->iva_dma, GFP_KERNEL);
++	if (!w->buf || !w->pt || !w->iva)
++		return -ENOMEM;
++	for (i = 0; i < VSS_CHUNKS; i++) {
++		w->vss[i] = dmam_alloc_coherent(dev, SZ_1M, &w->vss_dma[i], GFP_KERNEL);
++		if (!w->vss[i])
++			return -ENOMEM;
++	}
++	for (i = 0; i < DRAM_FW_CHUNKS; i++) {
++		w->fw[i] = dmam_alloc_coherent(dev, SZ_1M, &w->fw_dma[i], GFP_KERNEL);
++		if (!w->fw[i]) {
++			dev_err(dev, "no memory for DSP firmware chunk %d\n", i);
++			return -ENOMEM;
++		}
++	}
++	w->misc.minor = MISC_DYNAMIC_MINOR;
++	w->misc.name = "wawa-pcm";
++	w->misc.fops = &wabox_fops;
++	w->misc.groups = wabox_groups;
++	w->misc.mode = 0666;
++	ret = misc_register(&w->misc);
++	if (ret)
++		return ret;
++	dev_set_drvdata(w->misc.this_device, &w->misc);
++	platform_set_drvdata(pdev, w);
++	dev_info(dev, "WawaOS ABOX (calliope boot test), page table %pad, buffer %pad\n",
++		 &w->pt_dma, &w->dma);
++	return 0;
++}
++
++static const struct of_device_id wabox_of_match[] = {
++	{ .compatible = "wawaos,exynos8895-abox" },
++	{ }
++};
++
++static struct platform_driver wabox_driver = {
++	.probe = wabox_probe,
++	.driver = {
++		.name = "wawa-abox",
++		.of_match_table = wabox_of_match,
++		.suppress_bind_attrs = true,
++	},
++};
++builtin_platform_driver(wabox_driver);

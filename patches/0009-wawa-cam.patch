@@ -1,0 +1,3816 @@
+diff --git a/drivers/soc/samsung/Makefile b/drivers/soc/samsung/Makefile
+--- a/drivers/soc/samsung/Makefile
++++ b/drivers/soc/samsung/Makefile
+@@ -17,3 +17,4 @@ obj-$(CONFIG_SAMSUNG_PM_CHECK)	+= s3c-pm-check.o
+ obj-$(CONFIG_ARCH_EXYNOS)	+= wawa-abox.o
+ obj-$(CONFIG_ARCH_EXYNOS)	+= wawa-g3d.o
+ obj-$(CONFIG_ARCH_EXYNOS)	+= wawa-scanout.o
++obj-$(CONFIG_ARCH_EXYNOS)	+= wawa-cam.o
+diff --git a/drivers/soc/samsung/wawa-cam.c b/drivers/soc/samsung/wawa-cam.c
+new file mode 100644
+index 0000000..6a81da9
+--- /dev/null
++++ b/drivers/soc/samsung/wawa-cam.c
+@@ -0,0 +1,3334 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * wawa-cam: Galaxy S8 cameras for WawaOS.
++ *
++ * Step 1 (2026-12-05): power the front camera the way Samsung's kernel does
++ * and read its sensor ID, so we know which sensor is fitted and that power,
++ * clock, reset and I2C all work. Nothing streams yet.
++ *
++ * Everything below is from Samsung's GPL dreamlte kernel (lineage-19.1):
++ *  - fimc-is-device-module-3h1.c, power on:  VDD_VTCAM_AF_2.8V, VDDA_2.9V_VT,
++ *    VDDIO_1.8V_VT, VDDD_1.2V_VT (+1 ms), reset high, MCLK pin to function
++ *    2 (+9 ms). Power off: MCLK pin off, reset low, AF, VDDD, VDDA, VDDIO.
++ *  - exynos8895-dreamlte_common.dtsi: those supplies are S2MPB02 (hsi2c_25,
++ *    0x59) LDO16 2.8 V, LDO13 2.8 V, LDO6 1.8 V, LDO5 1.05 V; front sensor
++ *    S5K3H1 at 0x35 (or Sony IMX320 at 0x10) on hsi2c_27; reset gpc0-3;
++ *    MCLK = CIS_CLK1 on gpk0-1, 26 MHz (setup-fimc-is-sensor.c).
++ *  - s2mpb02-private.h: LnCTRL = 0x1d + n; bit 7 = on; bits 6:0 = voltage,
++ *    LDO1-5 600 mV + 12.5 mV steps, LDO6-18 600 mV + 25 mV steps.
++ * the developer approved the camera supply writes (2026-12-05 09:44, vendor values).
++ * Every PMIC write is logged with register, old and new value.
++ *
++ * Step 2 (2026-12-05): receive raw frames from the front camera.
++ *  - CAM power domain: PMU 0x4020 CONFIGURATION = 0xf, wait STATUS 0x4024
++ *    (pmucal_local_exynos8895.h cam_on/cam_off).
++ *  - CMU_CAM 0x12C00000: user mux CAM_BUS (0x100 bit 4) to the CMU_TOP
++ *    clock, clock gates forced on where they are in manual-off state
++ *    (cmucal-sfr.c offsets). CMU_TOP CAM_BUS gate via the clock framework.
++ *  - D-PHY of CSIS1 (m1s2s2): PMU 0x730 bit 0 isolation bypass (shared only
++ *    with CSIS3, never 0x710 which belongs to the display), SYSREG_CAM
++ *    0x12C21050 bit 2 reset release (phy-exynos8895-mipi.c + camera dtsi).
++ *  - CSIS1 0x12CB0000 (CSIS v5.0) + CSISx4 DMA common 0x12CE0000:
++ *    fimc-is-hw-csi-v5_0.c csi_stream_on order, 8895 PHY defaults, 2 lanes,
++ *    settle 7, DT_ONLY interleave, CH0 RAW10 to DMA0, unpacked 16 bit.
++ *  - S5K3H1 mode 5 (1632x1224 30 fps, 719 Mbps/lane) from
++ *    fimc-is-cis-3h1-setA.h, then stream on as sensor_3h1_cis_stream_on.
++ * The capture runs only when written to sysfs "front" ("capture"); wawa-ui
++ * does that once per boot behind a crash guard. Interrupts are not used:
++ * the status registers are polled.
++ * Privacy (the developer 2026-12-05): build 1016 kept only numbers. the developer then asked
++ * to see the picture: the frame is readable by root in sysfs "frame" until
++ * "wipe" is written; wawa-ui saves it to /cache/wawaos only.
++ */
++#include <linux/clk.h>
++#include <linux/crc32.h>
++#include <linux/firmware.h>
++#include <linux/firmware/samsung/exynos-acpm-protocol.h>
++#include <linux/spi/spi.h>
++#include <linux/unaligned.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/dma-mapping.h>
++#include <linux/i2c.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/ktime.h>
++#include <linux/mfd/syscon.h>
++#include <linux/regmap.h>
++#include <linux/vmalloc.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/pinctrl/consumer.h>
++#include <linux/platform_device.h>
++#include <linux/pm_qos.h>
++#include <linux/workqueue.h>
++
++#define PB02_ADDR 0x59
++
++struct wcam {
++	struct device *dev;
++	struct i2c_adapter *pmic, *fbus, *abus;   /* abus: front lens motor (AK7372) */
++	int af_ok, af_pos;
++	int gain_max;                   /* the sensor's own analog gain limit (reg 0x0086), 0 = not read */
++	struct clk *mclk1;
++	struct pinctrl *pins;
++	struct pinctrl_state *front_on, *front_off;
++	struct gpio_desc *front_rst;
++	struct mutex lock;
++	struct delayed_work boot_probe;
++	int front_powered;
++	char front_id[96];
++	u16 front_chip;                 /* sensor id read at power on, 0 = none */
++	struct i2c_adapter *af_bus;     /* lens motor of the camera that streams */
++
++	/* rear camera (sensor + 73C3 companion on hsi2c_1, lens on hsi2c_2) */
++	struct i2c_adapter *rbus, *rabus;
++	struct spi_device *c3;
++	u8 *c3buf;
++	struct clk *mclk0, *mclk2;
++	struct pinctrl_state *rear_on, *rear_off;
++	struct gpio_desc *rear_rst, *comp_rst, *ois_rst;
++	int rear_powered, rear_mclk_on, rear_cmax, rear_line_ns;
++	u16 rear_chip;
++	u8 rear_addr;
++	void __iomem *csis0;
++
++	/* step 2: receiver */
++	struct regmap *pmu;
++	struct clk *cam_bus, *isphq_bus, *busc_bus;
++	void __iomem *cmu, *sysreg, *csis, *dmac, *mmu, *cmu_isphq, *bns, *cmu_busc, *cmu_mif, *cmu_top;
++	void __iomem *bts_cam[2], *sn_busc[4], *sysreg_bus;
++	int mclk_on;
++	u32 cam_mux0, cam_div0;
++	int cam_clk_saved;
++	int streaming, two_buf;         /* live view: sensor left running, 2 frame buffers */
++	u32 live_off;                   /* buffer the reader was given */
++	unsigned long live_j;           /* last time a reader asked */
++	struct delayed_work stream_wd;
++	struct pm_qos_request cpu_qos;
++	void *buf;                      /* frame buffer (dma coherent, < 4 GB) */
++	dma_addr_t buf_dma;
++	size_t buf_len, frame_len;      /* allocated / bytes of the last frame */
++	int frame_w, frame_h, frame_packed;
++	u8 *keep;                       /* best frame (or part) of the last capture */
++	int test_pattern;
++	char *rep;                      /* report of the last capture */
++	size_t rep_n;
++	const char *step;               /* what a live view start is doing (named when it fails) */
++	/* full-size photo burst: slot 0 takes the frames that are not kept */
++#define SHOT_KEEP 5
++	void *shot[SHOT_KEEP + 1];
++	dma_addr_t shot_dma[SHOT_KEEP + 1];
++	size_t shot_len;                /* bytes of one frame; 0 = no burst stored */
++	int shot_on, shot_n, shot_w, shot_h, live_coarse, live_gain;
++	int wr_retry, wr_lost;          /* sensor writes that needed a second try / were never acknowledged */
++	/* rear full-size photo: power firmware (ACPM) handle, INT rate before the raise */
++	struct acpm_handle *acpm;
++	unsigned long int_old;          /* Hz, 0 = no raise active */
++	int rear_full;                  /* the rear sensor runs its full-size mode */
++	/* phase-detect statistics read during the last rear photo (see rear_paf_read) */
++#define PAF_MAX 2344
++#define PAF_N 8
++	u8 *paf;                        /* PAF_N records: 20-byte header + PAF_MAX + 4 */
++	int paf_n, paf_sweeps;          /* records stored; lens sweeps since the rear camera opened */
++};
++
++#define REP_MAX 16384
++/* the embedded-data lines (VC ch2, EMB8) go to the last 2 MB of the buffer */
++#define EMB_OFF (6u << 20)
++/* live view: frames go to offset 0 and LIVE_B in turn (frame = 2996352 bytes) */
++#define LIVE_B (3u << 20)
++static __printf(2, 3) void rep(struct wcam *c, const char *fmt, ...)
++{
++	va_list ap;
++	char line[200];
++
++	va_start(ap, fmt);
++	vsnprintf(line, sizeof(line), fmt, ap);
++	va_end(ap);
++	dev_info(c->dev, "%s\n", line);
++	if (c->rep && c->rep_n + strlen(line) + 2 < REP_MAX)
++		c->rep_n += scnprintf(c->rep + c->rep_n, REP_MAX - c->rep_n, "%s\n", line);
++}
++
++static int pb02_read(struct wcam *c, u8 reg, u8 *val)
++{
++	struct i2c_msg m[2] = {
++		{ .addr = PB02_ADDR, .flags = 0, .len = 1, .buf = &reg },
++		{ .addr = PB02_ADDR, .flags = I2C_M_RD, .len = 1, .buf = val },
++	};
++	return i2c_transfer(c->pmic, m, 2) == 2 ? 0 : -EIO;
++}
++
++static int pb02_write(struct wcam *c, u8 reg, u8 val)
++{
++	u8 b[2] = { reg, val };
++	struct i2c_msg m = { .addr = PB02_ADDR, .flags = 0, .len = 2, .buf = b };
++	return i2c_transfer(c->pmic, &m, 1) == 1 ? 0 : -EIO;
++}
++
++/* one S2MPB02 LDO at its vendor voltage, on or off (logged) */
++static int ldo_set(struct wcam *c, const char *name, int n, int uv, int on)
++{
++	u8 reg = 0x1d + n, old, val;
++	int step = n <= 5 ? 12500 : 25000;
++	u8 sel = (uv - 600000) / step;
++	int ret = pb02_read(c, reg, &old);
++
++	if (ret) {
++		dev_err(c->dev, "S2MPB02 LDO%d (%s): read 0x%02x failed\n", n, name, reg);
++		return ret;
++	}
++	val = on ? (0x80 | sel) : (old & 0x7f);
++	if (val != old)
++		ret = pb02_write(c, reg, val);
++	dev_info(c->dev, "S2MPB02 LDO%d %-18s reg 0x%02x: 0x%02x -> 0x%02x (%s %d mV)%s\n",
++		 n, name, reg, old, val, on ? "on" : "off", uv / 1000, ret ? " WRITE FAILED" : "");
++	return ret;
++}
++
++/* 16-bit register read from a camera sensor (big-endian address and value) */
++static int sensor_read16(struct i2c_adapter *a, u8 addr, u16 reg, u16 *v)
++{
++	u8 r[2] = { reg >> 8, reg }, d[2];
++	struct i2c_msg m[2] = {
++		{ .addr = addr, .flags = 0, .len = 2, .buf = r },
++		{ .addr = addr, .flags = I2C_M_RD, .len = 2, .buf = d },
++	};
++	if (i2c_transfer(a, m, 2) != 2)
++		return -EIO;
++	*v = d[0] << 8 | d[1];
++	return 0;
++}
++
++/* A sensor write with up to 3 tries, 2 ms apart. Samsung's
++ * sensor_cis_set_registers (fimc-is-cis.c) logs a failed write and goes on
++ * with the next one; we do the same but try again first, and the report
++ * names the first failures. */
++static int sensor_write_try(struct wcam *c, struct i2c_adapter *a, u8 addr, u16 reg, u16 val, int len)
++{
++	int t, r = 0, e = 0;
++
++	for (t = 0; t < 3; t++) {
++		u8 b[4] = { reg >> 8, reg, len == 2 ? val >> 8 : val, val };
++		struct i2c_msg m = { .addr = addr, .flags = 0, .len = 2 + len, .buf = b };
++
++		r = i2c_transfer(a, &m, 1);
++		if (r == 1)
++			break;
++		if (!e)
++			e = r;
++		usleep_range(2000, 2200);
++	}
++	if (t) {
++		if (c->wr_retry + c->wr_lost < 8)
++			rep(c, "  I2C 0x%02x reg 0x%04x = 0x%04x: %s (first error %d)", addr, reg, val,
++			    t < 3 ? (t == 1 ? "answered on try 2" : "answered on try 3") : "NO answer in 3 tries", e);
++		if (t < 3)
++			c->wr_retry++;
++		else
++			c->wr_lost++;
++	}
++	return t < 3 ? 0 : -EIO;
++}
++
++static void front_power_off(struct wcam *c)
++{
++	if (!c->front_powered)
++		return;
++	if (c->front_off)
++		pinctrl_select_state(c->pins, c->front_off);
++	if (c->mclk_on)
++		clk_disable_unprepare(c->mclk1);
++	c->mclk_on = 0;
++	gpiod_set_value_cansleep(c->front_rst, 0);
++	ldo_set(c, "VDD_VTCAM_AF_2.8V", 16, 2800000, 0);
++	ldo_set(c, "VDDD_1.2V_VT", 5, 1050000, 0);
++	ldo_set(c, "VDDA_2.9V_VT", 13, 2800000, 0);
++	ldo_set(c, "VDDIO_1.8V_VT", 6, 1800000, 0);
++	c->front_powered = 0;
++	dev_info(c->dev, "front camera off\n");
++}
++
++static int front_power_on(struct wcam *c)
++{
++	int ret;
++
++	if (c->front_powered)
++		return 0;
++	gpiod_set_value_cansleep(c->front_rst, 0);
++	ret = ldo_set(c, "VDD_VTCAM_AF_2.8V", 16, 2800000, 1) ||
++	      ldo_set(c, "VDDA_2.9V_VT", 13, 2800000, 1) ||
++	      ldo_set(c, "VDDIO_1.8V_VT", 6, 1800000, 1) ||
++	      ldo_set(c, "VDDD_1.2V_VT", 5, 1050000, 1);
++	c->front_powered = 1;                 /* so a failure still powers off */
++	if (ret) {
++		ret = -EIO;
++		goto fail;
++	}
++	usleep_range(1000, 1200);
++	gpiod_set_value_cansleep(c->front_rst, 1);
++	ret = clk_set_rate(c->mclk1, 26000000);
++	if (!ret)
++		ret = clk_prepare_enable(c->mclk1);
++	c->mclk_on = !ret;
++	if (ret) {
++		dev_err(c->dev, "MCLK1 26 MHz failed: %d\n", ret);
++		goto fail;
++	}
++	if (c->front_on)
++		pinctrl_select_state(c->pins, c->front_on);
++	usleep_range(9000, 9500);
++	dev_info(c->dev, "front camera on: MCLK1 %lu Hz\n", clk_get_rate(c->mclk1));
++	return 0;
++fail:
++	front_power_off(c);
++	return ret;
++}
++
++/* which sensor is fitted: S5K3H1 at 0x35 or IMX320 at 0x10 */
++static void front_identify(struct wcam *c)
++{
++	static const struct { u8 addr; u16 reg; const char *name; } try[] = {
++		{ 0x35, 0x0000, "Samsung S5K3H1" },
++		{ 0x10, 0x0016, "Sony IMX320" },
++		{ 0x10, 0x0000, "Sony IMX320 (alt)" },
++	};
++	int found = 0;
++
++	snprintf(c->front_id, sizeof(c->front_id), "none answered");
++	c->front_chip = 0;
++	for (int i = 0; i < ARRAY_SIZE(try); i++) {
++		u16 v = 0;
++		int r = sensor_read16(c->fbus, try[i].addr, try[i].reg, &v);
++
++		dev_info(c->dev, "front sensor probe: 0x%02x reg 0x%04x -> %s 0x%04x (%s)\n",
++			 try[i].addr, try[i].reg, r ? "no answer" : "id", v, try[i].name);
++		if (!r && !found) {
++			snprintf(c->front_id, sizeof(c->front_id), "%s at 0x%02x, id 0x%04x",
++				 try[i].name, try[i].addr, v);
++			if (try[i].addr == 0x35)
++				c->front_chip = v;
++			found = 1;
++			break;                /* no probes at other addresses: an unanswered one right before the settings made the first write fail at times */
++		}
++	}
++	/* the AF actuator (AK7372) on hsi2c_28 is checked later with the driver */
++}
++
++
++/* ===================== step 2: CSIS receiver ============================ */
++
++#define PMU_CAM_CONF    0x4020
++#define PMU_CAM_STAT    0x4024
++#define PMU_MIPI_CSIS1  0x730           /* m1s2s2 PHY of CSIS1 (+CSIS3) */
++
++#define CMU_CAM_BASE    0x12C00000
++#define SYSREG_CAM_BASE 0x12C21000
++#define SYSREG_PHY_RST  0x050           /* 0x12C21050, CSIS1 PHY = bit 2 */
++#define CSIS1_BASE      0x12CB0000
++#define CSIS_DMAC_BASE  0x12CE0000
++#define SYSMMU_CAM0     0x12D10000
++#define CMU_ISPHQ_BASE  0x13100000
++#define PMU_ISPHQ_CONF  0x4100
++#define PMU_ISPHQ_STAT  0x4104
++#define SYSREG_CAM_USER_CON1 0x004       /* 0x12C21004 glue muxes */
++
++/* CSIS v5.0 registers (fimc-is-hw-csi-v5_0.h) */
++#define CSIS_VERSION    0x0000
++#define CSIS_CMN_CTRL   0x0004
++#define CSIS_CLK_CTRL   0x0008
++#define CSIS_INT_MSK0   0x0010
++#define CSIS_INT_SRC0   0x0014
++#define CSIS_INT_MSK1   0x0018
++#define CSIS_INT_SRC1   0x001C
++#define ISP_CONFIG(ch)  (0x0040 + 0x10 * (ch))
++#define ISP_RESOL(ch)   (0x0044 + 0x10 * (ch))
++#define FRM_CNT(ch)     (0x0100 + 4 * (ch))
++#define PHY_STATUS      0x0700
++#define PHY_CMN_CTRL    0x0704
++#define PHY_BCTRL(n)    ((n) < 4 ? 0x0708 + 4 * (n) : 0x0728 + 4 * ((n) - 4))
++#define PHY_SCTRL(n)    ((n) < 4 ? 0x0718 + 4 * (n) : 0x0748 + 4 * ((n) - 4))
++#define DMA_CTRL(vc)    (0x1000 + 0x100 * (vc))
++#define DMA_FMT(vc)     (0x1004 + 0x100 * (vc))
++#define DMA_ADDR(vc, i) (0x1010 + 0x100 * (vc) + 4 * (i))
++#define DMA_ACT_CTRL(vc) (0x1030 + 0x100 * (vc))
++#define DMA_RESOL(vc)   (0x1040 + 0x100 * (vc))
++#define DMA_DATA_CTRL   0x1400
++#define DMA_INT_MASK    0x1404
++#define DMA_INT_SRC     0x1408
++#define DMA_CMN_CTRL    0x1414
++#define DMA_ERR_CODE    0x1418
++#define OTF_FORMAT      0x141C
++
++#define CMN_CSI_EN      BIT(0)
++#define CMN_SW_RESET    BIT(1)
++
++#define IRQ_MASK0       0x0FFFFF1F
++#define DMA_IRQ_MASK    0x00F11FF0
++
++#define HW_FORMAT_RAW10 0x2B
++#define HW_FORMAT_EMB8  0x12
++
++static void cam_mask(void __iomem *b, u32 off, u32 mask, u32 val)
++{
++	writel((readl(b + off) & ~mask) | (val & mask), b + off);
++}
++
++static int pd_cam_on(struct wcam *c)
++{
++	u32 st = 0, conf = 0;
++	int ret;
++
++	regmap_read(c->pmu, PMU_CAM_STAT, &st);
++	regmap_read(c->pmu, PMU_CAM_CONF, &conf);
++	rep(c, "pd_cam: CONFIGURATION 0x%x, STATUS 0x%x (%s)", conf, st,
++	    (st & 0xf) == 0xf ? "already on" : "off");
++	if ((st & 0xf) == 0xf)
++		return 0;
++	regmap_update_bits(c->pmu, PMU_CAM_CONF, 0xf, 0xf);
++	ret = regmap_read_poll_timeout(c->pmu, PMU_CAM_STAT, st, (st & 0xf) == 0xf, 10, 20000);
++	rep(c, "pd_cam: power on %s (STATUS 0x%x)", ret ? "TIMED OUT" : "ok", st);
++	return ret;
++}
++
++static void pd_cam_off(struct wcam *c)
++{
++	u32 st = 0;
++	int ret;
++
++	regmap_update_bits(c->pmu, PMU_CAM_CONF, 0xf, 0);
++	ret = regmap_read_poll_timeout(c->pmu, PMU_CAM_STAT, st, (st & 0xf) == 0, 10, 20000);
++	rep(c, "pd_cam: power off %s (STATUS 0x%x)", ret ? "TIMED OUT" : "ok", st);
++}
++
++/* CMU_CAM gates the receiver path needs (cmucal-sfr.c). Each is logged; a
++ * gate in manual mode (bit 20) with its clock off (bit 21 = 0) is turned on. */
++static const struct { u16 off; const char *name; } cam_gates[] = {
++	{ 0x2000, "CMU_CAM pclk" },
++	{ 0x2010, "BTM_CAMD0" },
++	{ 0x2024, "ACLK_APB_ASYNCM_BNS" },
++	{ 0x2038, "APB_ASYNCM_CSISX4_DMA" },
++	{ 0x204c, "AXI2APB_IS_CAM_0" },
++	{ 0x2050, "AXI2APB_IS_CAM_1" },
++	{ 0x2054, "ACLK_BNS" },
++	{ 0x2060, "ACLK_CSIS1" },
++	{ 0x2064, "ACLK_CSIS1_DIV2" },
++	{ 0x2078, "ACLK_CSISX4_DMA" },
++	{ 0x20d0, "ACLK_SYSMMU_CAM0" },
++	{ 0x20fc, "XIU_D_CAM0_4X1" },
++	{ 0x2100, "XIU_P_CAM_1X2" },
++	{ 0x2104, "PCLK_ASYNCS_APB_BNS" },
++	{ 0x2118, "PCLK_ASYNCS_APB_CSISX4_DMA" },
++	{ 0x2148, "PCLK_SYSMMU_CAM0" },
++	{ 0x2154, "LHM_AXI_P_CAM" },
++	{ 0x2158, "LHS_AXI_D0_CAM" },
++	{ 0x215c, "LHS_AXI_D1_CAM" },
++	{ 0x2164, "RSTNSYNC_BUSD_DIV2" },
++	{ 0x2168, "RSTNSYNC_BUSD" },
++	{ 0x216c, "RSTNSYNC_BUSP" },
++	{ 0x217c, "SYSREG_CAM pclk" },
++	/* in Samsung's exynos8895_fimc_is_clk_on (setup-fimc-is.c) but missing
++	 * here until build 1215: the QoS engine in the CSISX4 DMA write path,
++	 * the second bus traffic monitor, bus counters, SYSMMU_CAM1, CFW */
++	{ 0x20c0, "ACLK_QE_CSISX4" },
++	{ 0x2138, "PCLK_QE_CSISX4" },
++	{ 0x2014, "BTM_CAMD0 pclk" },
++	{ 0x2018, "BTM_CAMD1 aclk" },
++	{ 0x201c, "BTM_CAMD1 pclk" },
++	{ 0x2080, "ACLK_BCM_CAM0" },
++	{ 0x2084, "ACLK_BCM_CAM1" },
++	{ 0x2130, "PCLK_BCM_CAM0" },
++	{ 0x2134, "PCLK_BCM_CAM1" },
++	{ 0x20d4, "ACLK_SYSMMU_CAM1" },
++	{ 0x214c, "PCLK_SYSMMU_CAM1" },
++	{ 0x212c, "PCLK_CFW_CAM" },
++	/* rear receiver CSIS0 (cmucal-sfr.c) */
++	{ 0x2058, "ACLK_CSIS0" },
++	{ 0x205c, "ACLK_CSIS0_DIV2" },
++	{ 0x2028, "ACLK_APB_ASYNCM_CSIS0" },
++	{ 0x2108, "PCLK_ASYNCS_APB_CSIS0" },
++};
++
++static void cmu_cam_setup(struct wcam *c)
++{
++	u32 v;
++	int i;
++
++	rep(c, "CMU_CAM: CAM_BUS_USER 0x%08x, CONTROLLER_OPTION 0x%08x, DIV_BUSD_DIV2 0x%08x, DIV_BUSP 0x%08x",
++	    readl(c->cmu + 0x100), readl(c->cmu + 0x800), readl(c->cmu + 0x1800), readl(c->cmu + 0x1804));
++	rep(c, "CMU_CAM: QCH CSIS1 0x%08x, CSISX4_DMA 0x%08x, SYSMMU_CAM0 0x%08x, CMU 0x%08x, BNS 0x%08x",
++	    readl(c->cmu + 0x301c), readl(c->cmu + 0x3028), readl(c->cmu + 0x3048), readl(c->cmu + 0x300c),
++	    readl(c->cmu + 0x3014));
++	rep(c, "CMU_CAM: QCH QE_CSISX4 0x%08x, BTM_CAMD0 0x%08x, BTM_CAMD1 0x%08x, LHS_AXI_D0 0x%08x, LHS_AXI_D1 0x%08x",
++	    readl(c->cmu + 0x3038), readl(c->cmu + 0x3004), readl(c->cmu + 0x3008), readl(c->cmu + 0x3064),
++	    readl(c->cmu + 0x3068));
++	v = readl(c->cmu + 0x100);
++	if (!(v & BIT(4))) {
++		writel(v | BIT(4), c->cmu + 0x100);
++		readl_poll_timeout_atomic(c->cmu + 0x100, v, !(v & BIT(7)), 1, 1000);
++		rep(c, "CMU_CAM: CAM_BUS_USER mux -> CMU_TOP clock: 0x%08x", readl(c->cmu + 0x100));
++	}
++	/* Samsung's BLK_CAM init (cal-if exynos8895 cmucal-vclklut.c
++	 * blk_cam_lut_params = { 1 }): DIV_CLK_CAM_BUSP = 1, APB at 266.5 MHz.
++	 * After our own pd_cam power-on it reads the reset value 0. */
++	v = readl(c->cmu + 0x1804);
++	if ((v & 0x7) != 1) {
++		writel((v & ~0x7) | 1, c->cmu + 0x1804);
++		rep(c, "CMU_CAM: DIV_BUSP 0x%08x -> 0x%08x (Samsung BLK_CAM value)", v, readl(c->cmu + 0x1804));
++	}
++	for (i = 0; i < ARRAY_SIZE(cam_gates); i++) {
++		u32 g = readl(c->cmu + cam_gates[i].off), n = g;
++
++		/* Samsung ra_set_gate(): MANUAL (bit 20) set -> CG_VAL (bit 21)
++		 * = 1; MANUAL clear -> ENABLE_AUTOMATIC_CLKGATING (bit 28) = 0 */
++		if (g & BIT(20))
++			n = g | BIT(21);
++		else
++			n = g & ~BIT(28);
++		if (n != g)
++			writel(n, c->cmu + cam_gates[i].off);
++		rep(c, "  gate 0x%04x %-28s 0x%08x%s", cam_gates[i].off, cam_gates[i].name, g,
++		    n != g ? " -> clock on" : "");
++	}
++}
++
++static void phy_csis1(struct wcam *c, int on)
++{
++	u32 iso = 0, rst;
++
++	regmap_read(c->pmu, PMU_MIPI_CSIS1, &iso);
++	rst = readl(c->sysreg + SYSREG_PHY_RST);
++	if (on) {
++		regmap_update_bits(c->pmu, PMU_MIPI_CSIS1, 1, 1);
++		writel(rst & ~BIT(2), c->sysreg + SYSREG_PHY_RST);
++		writel(rst | BIT(2), c->sysreg + SYSREG_PHY_RST);
++	} else {
++		writel(rst & ~BIT(2), c->sysreg + SYSREG_PHY_RST);
++		regmap_update_bits(c->pmu, PMU_MIPI_CSIS1, 1, 0);
++	}
++	rep(c, "D-PHY CSIS1 %s: PMU 0x730 0x%x -> 0x%x, SYSREG 0x12C21050 0x%x -> 0x%x",
++	    on ? "on" : "off", iso, ({ u32 t = 0; regmap_read(c->pmu, PMU_MIPI_CSIS1, &t); t; }),
++	    rst, readl(c->sysreg + SYSREG_PHY_RST));
++}
++
++
++/* Samsung's routing for the front camera (fimc-is-hw-chain.c v5_2_0,
++ * fimc_is_hw_camif_cfg, single sensor on CSIS1): the receiver's live (OTF)
++ * output must go somewhere that takes it. CSIS1 -> WOBNS mux (1) -> 3AA input
++ * of ISPHQ (1); BNS keeps CSIS0 (0); 3AAW (ISPLP) takes BNS (0).
++ * USER_CON1: BNS bits 8-9, WOBNS bits 10-11, ISPHQ bit 12, ISPLP bit 13. */
++static u32 route_old;
++/* FIMC-BNS v4.20.0 (Samsung fimc-is-hw-flite-v4_20_0.c), used as the sink of
++ * CSIS1's live (OTF) output: Samsung's flite_stream_on order, but with the
++ * BNS output switched off (OLOCAL_DISABLE, as in Samsung's flite_stream_off),
++ * so it takes every line and passes nothing on. No binning (front is_bns=0). */
++#define BNS_BASE        0x12C80000
++#define BNS_CISRCSIZE   0x00
++#define BNS_CIGCTRL     0x04
++#define BNS_CIIMGCPT    0x08
++#define BNS_CIWDOFST    0x10
++#define BNS_CIWDOFST2   0x14
++#define BNS_CISTATUS    0x40
++#define BNS_CISTATUS2   0x44
++#define BNS_CIVERINFO   0x104
++#define BNS_BINNINGON   0x120
++#define BNS_OLOCAL_DIS  BIT(22)
++#define BNS_SWRST       BIT(17)
++static void bns_start(struct wcam *c, u32 w, u32 h)
++{
++	u32 g;
++
++	rep(c, "BNS 0x12C80000: VERSION 0x%08x, CIGCTRL 0x%08x, CIIMGCPT 0x%08x, STATUS 0x%08x, BINNINGON 0x%08x",
++	    readl(c->bns + BNS_CIVERINFO), readl(c->bns + BNS_CIGCTRL), readl(c->bns + BNS_CIIMGCPT),
++	    readl(c->bns + BNS_CISTATUS), readl(c->bns + BNS_BINNINGON));
++	/* 1. init: flite_hw_force_reset */
++	writel(readl(c->bns + BNS_CIGCTRL) | BNS_SWRST, c->bns + BNS_CIGCTRL);
++	udelay(10);
++	g = readl(c->bns + BNS_CIGCTRL);
++	rep(c, "BNS: software reset, CIGCTRL now 0x%08x", g);
++	g &= ~BNS_SWRST;
++	/* 2./3. no BNS DMA on this chip; live output off (Samsung: true here) */
++	g |= BNS_OLOCAL_DIS;
++	writel(g, c->bns + BNS_CIGCTRL);
++	/* 4. start_fimc_lite: source size, window offset 0, format RAW10 (0x2B) */
++	writel(w << 16 | h, c->bns + BNS_CISRCSIZE);
++	writel(BIT(31), c->bns + BNS_CIWDOFST);
++	writel(0, c->bns + BNS_CIWDOFST2);
++	g = readl(c->bns + BNS_CIGCTRL);
++	g = (g & ~(0x3f << 24)) | (0x2b << 24);
++	/* interrupt sources on (start, end, last capture, line), as Samsung */
++	g &= ~(BIT(4) | BIT(6) | BIT(7) | BIT(8));
++	writel(g, c->bns + BNS_CIGCTRL);
++	/* flite_hw_enable: clear last-capture-end, capture start */
++	writel(readl(c->bns + BNS_CISTATUS2) & ~BIT(1), c->bns + BNS_CISTATUS2);
++	writel(readl(c->bns + BNS_CIIMGCPT) | BIT(31), c->bns + BNS_CIIMGCPT);
++	rep(c, "BNS set: SRCSIZE 0x%08x CIGCTRL 0x%08x WDOFST 0x%08x CIIMGCPT 0x%08x STATUS 0x%08x",
++	    readl(c->bns + BNS_CISRCSIZE), readl(c->bns + BNS_CIGCTRL), readl(c->bns + BNS_CIWDOFST),
++	    readl(c->bns + BNS_CIIMGCPT), readl(c->bns + BNS_CISTATUS));
++}
++
++static void bns_report(struct wcam *c, const char *when)
++{
++	rep(c, "BNS %s: CIGCTRL 0x%08x CIIMGCPT 0x%08x STATUS 0x%08x STATUS2 0x%08x (STATUS bits: 22 VVALID 21 HVALID 20 DVALID, 5 frame start, 4 frame end)",
++	    when, readl(c->bns + BNS_CIGCTRL), readl(c->bns + BNS_CIIMGCPT),
++	    readl(c->bns + BNS_CISTATUS), readl(c->bns + BNS_CISTATUS2));
++}
++
++static void bns_stop(struct wcam *c)
++{
++	/* flite_stream_off: output off, capture stop */
++	writel(readl(c->bns + BNS_CIGCTRL) | BNS_OLOCAL_DIS, c->bns + BNS_CIGCTRL);
++	writel(readl(c->bns + BNS_CIIMGCPT) & ~BIT(31), c->bns + BNS_CIIMGCPT);
++}
++
++/* src 1: front (CSIS1 -> BNS), src 0: rear (CSIS0 -> BNS, Samsung's rear
++ * path), -1: back to what was there */
++static void route_cam(struct wcam *c, int src)
++{
++	u32 v = readl(c->sysreg + SYSREG_CAM_USER_CON1), n;
++
++	if (src >= 0) {
++		route_old = v;
++		n = v & ~((0x3 << 8) | (0x3 << 10) | BIT(12) | BIT(13));
++		/* the receiver -> BNS (the live output's only consumer); WOBNS takes
++		 * the idle CSIS2 so nothing else waits on it; 3AA/3AAW from BNS,
++		 * whose own output is switched off (bns_start) */
++		n |= (src << 8) | (2 << 10);
++	} else {
++		n = route_old;
++	}
++	writel(n, c->sysreg + SYSREG_CAM_USER_CON1);
++	rep(c, "SYSREG_CAM USER_CON1 (glue muxes): 0x%08x -> 0x%08x (BNS in %u, WOBNS in %u, 3AA in %s, 3AAW in %s)",
++	    v, readl(c->sysreg + SYSREG_CAM_USER_CON1), (n >> 8) & 3, (n >> 10) & 3,
++	    n & BIT(12) ? "WOBNS" : "BNS", n & BIT(13) ? "WOBNS" : "BNS");
++}
++static void route_front(struct wcam *c, int on) { route_cam(c, on ? 1 : -1); }
++
++/* ISPHQ power domain (holds the 3AA that takes the live output):
++ * pmucal isphq_on/isphq_off, CMU_ISPHQ user mux like CMU_CAM */
++static int isphq_power(struct wcam *c, int on)
++{
++	u32 st = 0, conf = 0, v;
++	int ret;
++
++	regmap_read(c->pmu, PMU_ISPHQ_STAT, &st);
++	regmap_read(c->pmu, PMU_ISPHQ_CONF, &conf);
++	if (on) {
++		rep(c, "pd_isphq: CONFIGURATION 0x%x, STATUS 0x%x (%s)", conf, st,
++		    (st & 0xf) == 0xf ? "already on" : "off");
++		ret = clk_prepare_enable(c->isphq_bus);
++		rep(c, "CMU_TOP ISPHQ_BUS clock: %lu Hz (%d)", clk_get_rate(c->isphq_bus), ret);
++		if (ret)
++			return ret;
++		if ((st & 0xf) != 0xf) {
++			regmap_update_bits(c->pmu, PMU_ISPHQ_CONF, 0xf, 0xf);
++			ret = regmap_read_poll_timeout(c->pmu, PMU_ISPHQ_STAT, st, (st & 0xf) == 0xf, 10, 20000);
++			rep(c, "pd_isphq: power on %s (STATUS 0x%x)", ret ? "TIMED OUT" : "ok", st);
++			if (ret) {
++				clk_disable_unprepare(c->isphq_bus);
++				return ret;
++			}
++		}
++		rep(c, "CMU_ISPHQ: BUS_USER 0x%08x, CONTROLLER_OPTION 0x%08x, DIV_BUSP 0x%08x, QCH 3AA 0x%08x, gate TAA_ACLK 0x%08x",
++		    readl(c->cmu_isphq + 0x100), readl(c->cmu_isphq + 0x800), readl(c->cmu_isphq + 0x1800),
++		    readl(c->cmu_isphq + 0x3008), readl(c->cmu_isphq + 0x2040));
++		v = readl(c->cmu_isphq + 0x100);
++		if (!(v & BIT(4))) {
++			writel(v | BIT(4), c->cmu_isphq + 0x100);
++			readl_poll_timeout_atomic(c->cmu_isphq + 0x100, v, !(v & BIT(7)), 1, 1000);
++			rep(c, "CMU_ISPHQ: BUS_USER mux -> CMU_TOP clock: 0x%08x", readl(c->cmu_isphq + 0x100));
++		}
++		return 0;
++	}
++	regmap_update_bits(c->pmu, PMU_ISPHQ_CONF, 0xf, 0);
++	ret = regmap_read_poll_timeout(c->pmu, PMU_ISPHQ_STAT, st, (st & 0xf) == 0, 10, 20000);
++	rep(c, "pd_isphq: power off %s (STATUS 0x%x)", ret ? "TIMED OUT" : "ok", st);
++	clk_disable_unprepare(c->isphq_bus);
++	return 0;
++}
++
++static void sysmmu_check(struct wcam *c)
++{
++	rep(c, "SYSMMU_CAM0 0x12D10000: CTRL 0x%08x CFG 0x%08x STATUS 0x%08x VERSION 0x%08x (CTRL bit 0 = 0 means bypass)",
++	    readl(c->mmu + 0x0), readl(c->mmu + 0x4), readl(c->mmu + 0x8), readl(c->mmu + 0x34));
++}
++
++static int csis_reset(struct wcam *c)
++{
++	u32 v;
++	int ret;
++
++	cam_mask(c->csis, CSIS_CMN_CTRL, CMN_SW_RESET, CMN_SW_RESET);
++	ret = readl_poll_timeout_atomic(c->csis + CSIS_CMN_CTRL, v, !(v & CMN_SW_RESET), 10, 1000);
++	for (int vc = 0; vc < 4; vc++)          /* all DMA channels off */
++		cam_mask(c->csis, DMA_CTRL(vc), 0x3, 0x1);
++	return ret;
++}
++
++/* DMA writer settings tried by the capture (build 1016 measured: Samsung's
++ * defaults with 16-bit output store ~44 lines, then DMA_ERROR (FIFO full) +
++ * abort every frame, while the receiver sees clean frames) */
++struct dma_var {
++	const char *name;
++	u8 packed, matrix, pixmode, inpath, slow;
++	u16 sram0, sram1;
++};
++/* build 1024 measured: changing the receiver while the sensor streams loses
++ * sync for good, so every try now stops the sensor, resets the receiver and
++ * starts the sensor again. "slow" = line length doubled (15 fps): half the
++ * average data rate, to test whether the memory path is too slow. */
++static const struct dma_var dma_vars[] = {
++	{ "16 bit, Samsung defaults",       0, 0, 1, 1, 0, 0x140, 0x140 },
++	{ "packed RAW10 (Samsung's choice)", 1, 0, 1, 1, 0, 0x140, 0x140 },
++	{ "16 bit, 15 fps",                 0, 0, 1, 1, 1, 0x140, 0x140 },
++	{ "packed RAW10, 15 fps",           1, 0, 1, 1, 1, 0x140, 0x140 },
++	{ "16 bit, CSIS1 on SRAM1 big",     0, 2, 1, 1, 0, 0x140, 0x260 },
++	{ "packed, CSIS1 on SRAM1 big",     1, 2, 1, 1, 0, 0x140, 0x260 },
++	{ "16 bit, pixel mode 0",           0, 0, 0, 1, 0, 0x140, 0x140 },
++	{ "16 bit, DMA input OTF",          0, 0, 1, 0, 0, 0x140, 0x140 },
++};
++
++/* fimc-is-hw-csi-v5_0.c: csi_hw_s_phy_default_value .. csi_hw_enable */
++static void csis_setup(struct wcam *c, int w, int h, int settle, int lanes, const struct dma_var *dv)
++{
++	int packed = dv->packed;
++	static const u32 vc_fmt[4][2] = {      /* 3H1 vci (module-3h1.c), DT_ONLY */
++		{ 0, HW_FORMAT_RAW10 }, { 1, 0 }, { 0, HW_FORMAT_EMB8 }, { 3, 0 },
++	};
++	u32 v;
++
++	writel(0x1F4, c->csis + PHY_BCTRL(0));
++	writel(0x800, c->csis + PHY_BCTRL(1));
++	writel(0x10001249, c->csis + PHY_BCTRL(2));
++	writel(0x500002, c->csis + PHY_BCTRL(3));
++	writel(0x9E003E00, c->csis + PHY_SCTRL(0));
++	writel(0x46, c->csis + PHY_SCTRL(1));
++	writel(0xC000002C, c->csis + PHY_SCTRL(2));
++	writel(0xC000, c->csis + PHY_SCTRL(3));          /* CSI_ID_B */
++
++	cam_mask(c->csis, PHY_CMN_CTRL, 0xff000000, settle << 24);   /* HSSETTLE */
++	cam_mask(c->csis, PHY_CMN_CTRL, 0x00ff0000, 1 << 16);        /* S_CLKSETTLECTL */
++	/* lanes; deskew stays off below 1.5 Gbps (Samsung sets DESKEW_ENABLE anyway) */
++	v = readl(c->csis + CSIS_CMN_CTRL);
++	v = (v & ~(0x3 << 8)) | ((lanes - 1) << 8) | BIT(12);
++	writel(v, c->csis + CSIS_CMN_CTRL);
++	cam_mask(c->csis, PHY_CMN_CTRL, 0x1e, ((1 << lanes) - 1) << 1); /* ENABLE_DAT */
++	cam_mask(c->csis, CSIS_CMN_CTRL, 0x3 << 10, 1 << 10);  /* CSI_MODE_DT_ONLY */
++
++	for (int ch = 0; ch < 4; ch++) {
++		v = readl(c->csis + ISP_CONFIG(ch));
++		v &= ~(0x3 | (0x3f << 2) | BIT(11) | (0x3 << 12));
++		v |= vc_fmt[ch][0] | (vc_fmt[ch][1] << 2) | (dv->pixmode << 12);  /* Samsung: PIXEL_MODE 1 */
++		writel(v, c->csis + ISP_CONFIG(ch));
++		writel(h << 16 | w, c->csis + ISP_RESOL(ch));
++	}
++	cam_mask(c->csis, OTF_FORMAT, 0x3, 0);           /* RAW10 */
++
++	writel(IRQ_MASK0, c->csis + CSIS_INT_MSK0);
++	/* csi_stream_on: line interrupt at 70% of the frame (CSI_LINE_RATIO 14/20) */
++	writel(h * 14 / 20, c->csis + 0x110);                    /* LINE_INTR_CH0 */
++	cam_mask(c->csis, CSIS_INT_MSK1, 0x1, 0x1);             /* MSK_LINE_END ch0 */
++	writel(DMA_IRQ_MASK, c->csis + DMA_INT_MASK);
++
++	/* DMA0: 2D, legacy storage, RAW10; PACK12 bit = packed, 0 = 16 bit */
++	v = readl(c->csis + DMA_FMT(0));
++	v &= ~(BIT(5) | BIT(4) | BIT(3) | BIT(2) | 0x3);
++	v |= packed ? BIT(3) : 0;
++	writel(v, c->csis + DMA_FMT(0));
++	cam_mask(c->csis, DMA_RESOL(0), 0x3fff, w);
++	cam_mask(c->csis, DMA_DATA_CTRL, 1, dv->inpath);  /* Samsung: input path PRL (1) */
++	/* same buffer in all 8 slots (csi_hw_s_dma_addr), frame pointer 0 */
++	for (int i = 0; i < 8; i++) {
++		/* photo burst: slots 0, 1 and 7 go to the spare buffer, 2..6 are kept */
++		static const u8 smap[8] = { 0, 0, 1, 2, 3, 4, 5, 0 };
++
++		if (c->shot_on)
++			writel((u32)c->shot_dma[smap[i]], c->csis + DMA_ADDR(0, i));
++		else
++			writel((u32)c->buf_dma + (c->two_buf && (i & 1) ? LIVE_B : 0), c->csis + DMA_ADDR(0, i));
++	}
++	/* DMA0 on: DISABLE = 0, UPDT_PTR_EN = 1, UPDT_FRAMEPTR = 0 */
++	v = readl(c->csis + DMA_CTRL(0));
++	v &= ~(BIT(0) | (0x7 << 2));
++	v |= BIT(1);
++	writel(v, c->csis + DMA_CTRL(0));
++
++	/* DMA2 for the 3H1's embedded data (vci ch2 = EMB8, VCI_DMA_INTERNAL in
++	 * Samsung's module-3h1.c): csi_hw_s_config_dma for EMB8 = packet storage
++	 * mode, 2D, no PACK12; then csis_s_vc_dma_multibuf: address + DMA on.
++	 * Without a taker these lines have nowhere to go. */
++	v = readl(c->csis + DMA_FMT(2));
++	v &= ~(BIT(5) | BIT(4) | BIT(3) | BIT(2) | 0x3);
++	v |= BIT(4);                                     /* STORAGE_MODE packet */
++	writel(v, c->csis + DMA_FMT(2));
++	for (int i = 0; i < 8; i++)
++		writel((u32)c->buf_dma + EMB_OFF, c->csis + DMA_ADDR(2, i));
++	v = readl(c->csis + DMA_CTRL(2));
++	v &= ~(BIT(0) | (0x7 << 2));
++	v |= BIT(1);
++	writel(v, c->csis + DMA_CTRL(2));
++
++	/* CSISx4 DMA common (csi_hw_s_dma_common) */
++	writel((readl(c->dmac + 0x0) & ~0xf) | (0x1 << 2) | 0x2, c->dmac + 0x0);
++	writel(readl(c->dmac + 0x8) | BIT(1), c->dmac + 0x8);
++	writel((readl(c->dmac + 0xc) & ~(0x3ff << 16 | 0x3ff)) | (dv->sram1 << 16) | dv->sram0, c->dmac + 0xc);
++	writel((readl(c->dmac + 0x10) & ~0x1f) | dv->matrix, c->dmac + 0x10);
++
++	/* csi_hw_enable */
++	cam_mask(c->csis, CSIS_CMN_CTRL, 0xf << 16, 0xf << 16);   /* UPDATE_SHADOW */
++	cam_mask(c->csis, CSIS_CMN_CTRL, BIT(21), 0);              /* D-PHY */
++	cam_mask(c->csis, PHY_CMN_CTRL, BIT(0), BIT(0));           /* clock lane */
++	cam_mask(c->csis, CSIS_CMN_CTRL, CMN_CSI_EN, CMN_CSI_EN);
++}
++
++static void csis_stop(struct wcam *c)
++{
++	writel(0, c->csis + CSIS_INT_MSK0);
++	writel(0, c->csis + DMA_INT_MASK);
++	cam_mask(c->csis, DMA_CTRL(0), 0x3, 0x1);                 /* DMA0 off */
++	cam_mask(c->csis, DMA_CTRL(2), 0x3, 0x1);                 /* DMA2 off */
++	cam_mask(c->csis, PHY_CMN_CTRL, 0x1f, 0);
++	cam_mask(c->csis, CSIS_CMN_CTRL, CMN_CSI_EN, 0);
++}
++
++/* sensor register writes (16-bit address, big endian) */
++static int sensor_write(struct i2c_adapter *a, u8 addr, u16 reg, u16 val, int len)
++{
++	u8 b[4] = { reg >> 8, reg, len == 2 ? val >> 8 : val, val };
++	struct i2c_msg m = { .addr = addr, .flags = 0, .len = 2 + len, .buf = b };
++
++	return i2c_transfer(a, &m, 1) == 1 ? 0 : -EIO;
++}
++
++static int sensor_read8(struct i2c_adapter *a, u8 addr, u16 reg, u8 *v)
++{
++	u8 r[2] = { reg >> 8, reg };
++	struct i2c_msg m[2] = {
++		{ .addr = addr, .flags = 0, .len = 2, .buf = r },
++		{ .addr = addr, .flags = I2C_M_RD, .len = 1, .buf = v },
++	};
++	return i2c_transfer(a, m, 2) == 2 ? 0 : -EIO;
++}
++
++/* S5K3H1 setfile A mode 5: 1632x1224 30 fps, 2 lanes, 719.3 Mbps/lane, MCLK 26 MHz */
++static const u16 s5k3h1_1632x1224[][2] = {
++	{0xFCFC, 0x4000}, {0x6028, 0x2000}, {0x6214, 0x7971}, {0x6218, 0x7150},
++	{0x0344, 0x0010}, {0x0348, 0x0CCF}, {0x0346, 0x0010}, {0x034A, 0x099F},
++	{0x034C, 0x0660}, {0x034E, 0x04C8}, {0x0342, 0x2970}, {0x0340, 0x04F2},
++	{0x0900, 0x0112}, {0x0386, 0x0003}, {0x0400, 0x0001}, {0x0404, 0x0020},
++	{0x379E, 0x0104}, {0x31B8, 0x0020}, {0x37FA, 0x0032}, {0xF46C, 0x0010},
++	{0xF414, 0x64C6}, {0xF416, 0x002F}, {0xF462, 0x0000}, {0xF464, 0x0000},
++	{0xF476, 0x0082}, {0x37C2, 0x0804}, {0x37C6, 0x0403}, {0x37BE, 0x0909},
++	{0x37BA, 0x130D}, {0xF44C, 0x0014}, {0xF452, 0x000B}, {0xF44E, 0x0012},
++	{0x37DE, 0x0000}, {0x37E0, 0x7FE7}, {0x37E2, 0x03FF}, {0x37F0, 0x007F},
++	{0x0200, 0x13B8}, {0x021C, 0x13B8}, {0x3158, 0x0060}, {0x3254, 0x0001},
++	{0x3258, 0x0001}, {0x325C, 0x0003}, {0x3260, 0x0002}, {0x3298, 0x000A},
++	{0x32B8, 0x0002}, {0x32BC, 0x0000}, {0x31B2, 0x0200}, {0x3ACE, 0xFECD},
++	{0x3B00, 0xFEF6}, {0x3B32, 0xFEF6}, {0x3E0C, 0x0FF7}, {0x3DF8, 0x1008},
++	{0x3E02, 0x1008}, {0x3AC4, 0xFF29}, {0x3AF6, 0xFF3E}, {0x3B28, 0xFF3E},
++	{0x3E0A, 0x0FF7}, {0x3DF6, 0x1000}, {0x3E00, 0x1000}, {0x3ABA, 0xFF43},
++	{0x3AEC, 0xFF7B}, {0x3B1E, 0xFF7B}, {0x3E08, 0x1000}, {0x3DF4, 0x0FF7},
++	{0x3DFE, 0x0FF7}, {0x3DE4, 0x0001}, {0x3AA4, 0x0100}, {0xF4A2, 0x000C},
++	{0x0136, 0x1A00}, {0x1130, 0x43CA}, {0x1132, 0x0000}, {0x0304, 0x0007},
++	{0x0306, 0x00A3}, {0x030C, 0x0003}, {0x030E, 0x0053}, {0x300A, 0x0001},
++	{0x3092, 0x0000}, {0x31AA, 0x0001}, {0xB134, 0x0000}, {0x307C, 0x0340},
++	{0x3052, 0x0104}, {0x6214, 0x7970}, {0x0216, 0x0000},
++};
++
++/* S5K3H1 setfile A mode 8: 752x1328 15 fps (Samsung setA, unchanged) */
++static const u16 s5k3h1_752x1328[][2] __maybe_unused = {
++	{0xFCFC, 0x4000}, {0x6028, 0x2000}, {0x6214, 0x7971}, {0x6218, 0x7150},
++	{0x0344, 0x04F8}, {0x0348, 0x07E7}, {0x0346, 0x0264}, {0x034A, 0x0793},
++	{0x034C, 0x02F0}, {0x034E, 0x0530}, {0x0342, 0x27A0}, {0x0340, 0x0A5C},
++	{0x0900, 0x0011}, {0x0386, 0x0001}, {0x0400, 0x0000}, {0x0404, 0x0010},
++	{0x379E, 0x0104}, {0x31B8, 0x0040}, {0x37FA, 0x0032}, {0xF46C, 0x0010},
++	{0xF414, 0x64C6}, {0xF416, 0x002F}, {0xF462, 0x0000}, {0xF464, 0x0000},
++	{0xF476, 0x0082}, {0x37C2, 0x0804}, {0x37C6, 0x0203}, {0x37BE, 0x0909},
++	{0x37BA, 0x130D}, {0xF44C, 0x0014}, {0xF452, 0x000B}, {0xF44E, 0x0012},
++	{0x37DE, 0x0000}, {0x37E0, 0x7FE7}, {0x37E2, 0x03FF}, {0x37F0, 0x007F},
++	{0x0200, 0x13B8}, {0x021C, 0x13B8}, {0x3158, 0x0007}, {0x3254, 0x0001},
++	{0x3258, 0x0001}, {0x325C, 0x0003}, {0x3260, 0x0002}, {0x3298, 0x000A},
++	{0x32B8, 0x0002}, {0x32BC, 0x0000}, {0x31B2, 0x0500}, {0x3ACE, 0xFECD},
++	{0x3B00, 0xFEF6}, {0x3B32, 0xFEF6}, {0x3E0C, 0x0FF7}, {0x3DF8, 0x1008},
++	{0x3E02, 0x1008}, {0x3AC4, 0xFF29}, {0x3AF6, 0xFF3E}, {0x3B28, 0xFF3E},
++	{0x3E0A, 0x0FF7}, {0x3DF6, 0x1000}, {0x3E00, 0x1000}, {0x3ABA, 0xFF43},
++	{0x3AEC, 0xFF7B}, {0x3B1E, 0xFF7B}, {0x3E08, 0x1000}, {0x3DF4, 0x0FF7},
++	{0x3DFE, 0x0FF7}, {0x3DE4, 0x0001}, {0x3AA4, 0x0100}, {0xF4A2, 0x000C},
++	{0x0136, 0x1A00}, {0x1130, 0x43CA}, {0x1132, 0x0000}, {0x0304, 0x0007},
++	{0x0306, 0x00A3}, {0x030C, 0x0003}, {0x030E, 0x0055}, {0x300A, 0x0000},
++	{0x3092, 0x0000}, {0x31AA, 0x0001}, {0xB134, 0x0000}, {0x307C, 0x0340},
++	{0x3052, 0x0104}, {0x6214, 0x7970}, {0x0216, 0x0000},
++};
++
++/* sensor mode used by the capture test: Samsung's mode 5 (front preview).
++ * Mode 8 (752 px lines) was dropped after build 1158: its 1128-byte lines
++ * are not a whole number of 16-byte bus words, so it cannot be compared. */
++/* S5K3H1 setfile A mode 0: 3264x2448 30 fps (full size), 2 lanes, 1473.3 Mbps/lane, MCLK 26 MHz */
++static const u16 s5k3h1_3264x2448[][2] = {
++	{0xFCFC, 0x4000}, {0x6028, 0x2000}, {0x6214, 0x7971}, {0x6218, 0x7150},
++	{0x0344, 0x0010}, {0x0348, 0x0CCF}, {0x0346, 0x0010}, {0x034A, 0x099F},
++	{0x034C, 0x0CC0}, {0x034E, 0x0990}, {0x0342, 0x13D0}, {0x0340, 0x0A5C},
++	{0x0900, 0x0011}, {0x0386, 0x0001}, {0x0400, 0x0000}, {0x0404, 0x0010},
++	{0x379E, 0x0104}, {0x31B8, 0x0040}, {0x37FA, 0x0032}, {0xF46C, 0x0010},
++	{0xF414, 0x64C6}, {0xF416, 0x002F}, {0xF462, 0x0000}, {0xF464, 0x0000},
++	{0xF476, 0x0082}, {0x37C2, 0x0804}, {0x37C6, 0x0203}, {0x37BE, 0x0909},
++	{0x37BA, 0x130D}, {0xF44C, 0x0014}, {0xF452, 0x000B}, {0xF44E, 0x0012},
++	{0x37DE, 0x0000}, {0x37E0, 0x7FE7}, {0x37E2, 0x03FF}, {0x37F0, 0x007F},
++	{0x0200, 0x13B8}, {0x021C, 0x13B8}, {0x3158, 0x0068}, {0x3254, 0x0001},
++	{0x3258, 0x0001}, {0x325C, 0x0003}, {0x3260, 0x0002}, {0x3298, 0x000A},
++	{0x32B8, 0x0002}, {0x32BC, 0x0000}, {0x31B2, 0x0200}, {0x3ACE, 0xFECD},
++	{0x3B00, 0xFEF6}, {0x3B32, 0xFEF6}, {0x3E0C, 0x0FF7}, {0x3DF8, 0x1008},
++	{0x3E02, 0x1008}, {0x3AC4, 0xFF29}, {0x3AF6, 0xFF3E}, {0x3B28, 0xFF3E},
++	{0x3E0A, 0x0FF7}, {0x3DF6, 0x1000}, {0x3E00, 0x1000}, {0x3ABA, 0xFF43},
++	{0x3AEC, 0xFF7B}, {0x3B1E, 0xFF7B}, {0x3E08, 0x1000}, {0x3DF4, 0x0FF7},
++	{0x3DFE, 0x0FF7}, {0x3DE4, 0x0001}, {0x3AA4, 0x0100}, {0xF4A2, 0x000C},
++	{0x0136, 0x1A00}, {0x1130, 0x43CA}, {0x1132, 0x0000}, {0x0304, 0x0007},
++	{0x0306, 0x00A3}, {0x030C, 0x0003}, {0x030E, 0x0055}, {0x300A, 0x0000},
++	{0x3092, 0x0001}, {0x31AA, 0x0001}, {0xB134, 0x0000}, {0x307C, 0x0340},
++	{0x3052, 0x0104}, {0x6214, 0x7970}, {0x0216, 0x0100},
++};
++
++struct smode { const u16 (*tab)[2]; int n, w, h, fps, frame_lines, settle; const char *name; };
++static const struct smode smodes[] = {
++	{ s5k3h1_1632x1224, ARRAY_SIZE(s5k3h1_1632x1224), 1632, 1224, 30, 0x4F2, 7, "mode 5 1632x1224@30" },
++	{ s5k3h1_3264x2448, ARRAY_SIZE(s5k3h1_3264x2448), 3264, 2448, 30, 0xA5C, 15, "mode 0 3264x2448@30 (full size)" },
++};
++static const struct smode *sm = &smodes[0];
++#define FRONT_ADDR 0x35
++#define FRONT_W (sm->w)
++#define FRONT_H (sm->h)
++#define FILL 0xA5
++
++static int sensor_start(struct wcam *c, int coarse, int gain, int slow)
++{
++	struct i2c_adapter *a = c->fbus;
++	int ret = 0;
++
++	c->wr_retry = c->wr_lost = 0;
++	for (int i = 0; i < sm->n && c->wr_lost < 4; i++)
++		sensor_write_try(c, a, FRONT_ADDR, sm->tab[i][0], sm->tab[i][1], 2);
++	if (c->wr_lost) {
++		rep(c, "S5K3H1: mode settings: %d writes never answered, %d needed another try", c->wr_lost, c->wr_retry);
++		return -EIO;
++	}
++	ret = sensor_write_try(c, a, FRONT_ADDR, 0x3092, 0x0000, 2);             /* no companion */
++	/* SMIA test pattern 2 = colour bars (as Samsung's cis-6b2.c): known picture */
++	if (c->test_pattern)
++		ret |= sensor_write_try(c, a, FRONT_ADDR, 0x0600, 0x0002, 2);
++	if (slow)                                                         /* line length x2 */
++		ret |= sensor_write_try(c, a, FRONT_ADDR, 0x0342, 0x52E0, 2);
++	/* exposure: coarse integration lines (frame is 0x4F2 = 1266 lines), analog gain 32 = 1x */
++	ret |= sensor_write_try(c, a, FRONT_ADDR, 0x0104, 0x01, 1);
++	ret |= sensor_write_try(c, a, FRONT_ADDR, 0x0202, coarse, 2);
++	ret |= sensor_write_try(c, a, FRONT_ADDR, 0x0204, gain, 2);
++	ret |= sensor_write_try(c, a, FRONT_ADDR, 0x0104, 0x00, 1);
++	msleep(8);
++	ret |= sensor_write_try(c, a, FRONT_ADDR, 0x6028, 0x4000, 2);
++	ret |= sensor_write_try(c, a, FRONT_ADDR, 0x0100, 0x01, 1);              /* stream on */
++	ret |= sensor_write_try(c, a, FRONT_ADDR, 0x0216, 0x00, 1);              /* WDR off */
++	rep(c, "S5K3H1: %s", c->test_pattern ? "test pattern: colour bars (0x0600 = 2)" : "real image");
++	rep(c, "S5K3H1: %s%s (%d writes, frame %d lines), exposure %d lines, gain %d/32, stream on %s",
++	    sm->name, slow ? " (line length x2)" : "", sm->n, sm->frame_lines, coarse, gain, ret ? "FAILED" : "ok");
++	if (c->wr_retry || c->wr_lost)
++		rep(c, "S5K3H1: I2C: %d writes needed another try, %d never answered", c->wr_retry, c->wr_lost);
++	return ret ? -EIO : 0;
++}
++
++static void sensor_stop(struct wcam *c)
++{
++	u8 fc = 0;
++
++	sensor_read8(c->fbus, FRONT_ADDR, 0x0005, &fc);                  /* frame count */
++	sensor_write(c->fbus, FRONT_ADDR, 0x6028, 0x4000, 2);
++	sensor_write(c->fbus, FRONT_ADDR, 0x0100, 0x00, 1);
++	rep(c, "S5K3H1: stream off (sensor frame counter %u)", fc);
++}
++
++/* bytes the DMA wrote: last u64 that is not the fill pattern */
++static size_t region_written(const u8 *base, size_t len)
++{
++	const u64 *q = (const u64 *)base;
++	const u64 fill = 0x0101010101010101ULL * FILL;
++	size_t i = len / 8;
++
++	while (i > 0 && q[i - 1] == fill)
++		i--;
++	if (!i)
++		return 0;
++	{
++		const u8 *b = (const u8 *)&q[i - 1];
++		int k = 8;
++
++		while (k > 0 && b[k - 1] == FILL)
++			k--;
++		return (i - 1) * 8 + k;
++	}
++}
++
++static size_t dma_written(struct wcam *c)
++{
++	return region_written(c->buf, EMB_OFF);
++}
++
++static size_t __maybe_unused dma_written_old(struct wcam *c)
++{
++	const u64 *q = c->buf;
++	const u64 fill = 0x0101010101010101ULL * FILL;
++	size_t i = c->buf_len / 8;
++
++	while (i > 0 && q[i - 1] == fill)
++		i--;
++	if (!i)
++		return 0;
++	{
++		const u8 *b = (const u8 *)&q[i - 1];
++		int k = 8;
++
++		while (k > 0 && b[k - 1] == FILL)
++			k--;
++		return (i - 1) * 8 + k;
++	}
++}
++
++struct meas { int dma_end, dma_start, dma_err, dma_abort, csis_end, over; size_t bytes; };
++
++/* watch the receiver for ms milliseconds; log changes if verbose */
++static void measure(struct wcam *c, int ms, int verbose, struct meas *m)
++{
++	ktime_t t0 = ktime_get();
++	u32 last_src0 = ~0u, last_dsrc = ~0u, last_cnt = ~0u;
++	int snaps = 0;
++
++	memset(m, 0, sizeof(*m));
++	while (ktime_ms_delta(ktime_get(), t0) < ms) {
++		u32 src0 = readl(c->csis + CSIS_INT_SRC0);
++		u32 dsrc = readl(c->csis + DMA_INT_SRC);
++		u32 cnt = readl(c->csis + FRM_CNT(0));
++
++		if (src0)
++			writel(src0, c->csis + CSIS_INT_SRC0);
++		if (dsrc)
++			writel(dsrc, c->csis + DMA_INT_SRC);
++		m->dma_start += !!(dsrc & (0xf << 4));
++		m->dma_end += !!(dsrc & (0xf << 8));
++		m->dma_err += !!(dsrc & BIT(12));
++		m->dma_abort += !!(dsrc & BIT(16));
++		m->csis_end += !!(src0 & (0xf << 20));
++		m->over += !!(src0 & BIT(4));
++		if (verbose && (src0 != last_src0 || dsrc != last_dsrc || cnt != last_cnt) && snaps < 12) {
++			rep(c, "  %4lld ms: INT_SRC0 0x%08x DMA_INT_SRC 0x%08x FRM_CNT0 %u PHY_STATUS 0x%08x DMA0_ACT 0x%08x",
++			    ktime_ms_delta(ktime_get(), t0), src0, dsrc, cnt,
++			    readl(c->csis + PHY_STATUS), readl(c->csis + DMA_ACT_CTRL(0)));
++			snaps++;
++			last_src0 = src0; last_dsrc = dsrc; last_cnt = cnt;
++		}
++		usleep_range(1000, 1200);
++	}
++	m->bytes = dma_written(c);
++}
++
++
++/* microsecond trace of one frame: when do overflow, DMA error and the 70%
++ * line interrupt happen relative to frame start? (read + clear only) */
++struct tev { u32 us, src0, src1, dsrc, act; };
++static void trace_frame(struct wcam *c)
++{
++	static struct tev ev[48];
++	int n = 0;
++	ktime_t t0 = ktime_get(), fs = 0;
++	u32 src0;
++
++	/* wait for a frame start (first frame already gone: the next one) */
++	writel(~0u, c->csis + CSIS_INT_SRC0);
++	writel(~0u, c->csis + CSIS_INT_SRC1);
++	writel(~0u, c->csis + DMA_INT_SRC);
++	while (ktime_us_delta(ktime_get(), t0) < 100000) {
++		src0 = readl(c->csis + CSIS_INT_SRC0);
++		if (src0 & (0xf << 24)) {
++			fs = ktime_get();
++			break;
++		}
++		udelay(2);
++	}
++	if (!fs) {
++		rep(c, "trace: no frame start within 100 ms");
++		return;
++	}
++	ev[n++] = (struct tev){ 0, src0, readl(c->csis + CSIS_INT_SRC1), readl(c->csis + DMA_INT_SRC),
++				readl(c->csis + DMA_ACT_CTRL(0)) };
++	writel(src0, c->csis + CSIS_INT_SRC0);
++	writel(ev[0].src1, c->csis + CSIS_INT_SRC1);
++	writel(ev[0].dsrc, c->csis + DMA_INT_SRC);
++	{
++		u32 s0 = src0, s1 = ev[0].src1, sd = ev[0].dsrc;
++		int over = 0, dline = 0, last_over = 0, last_dline = 0;
++
++		while (ktime_us_delta(ktime_get(), fs) < 40000) {
++			u32 a = readl(c->csis + CSIS_INT_SRC0), b = readl(c->csis + CSIS_INT_SRC1);
++			u32 d = readl(c->csis + DMA_INT_SRC);
++			int us = ktime_us_delta(ktime_get(), fs);
++
++			if (!(a | b | d)) {
++				udelay(3);
++				continue;
++			}
++			writel(a, c->csis + CSIS_INT_SRC0);
++			writel(b, c->csis + CSIS_INT_SRC1);
++			writel(d, c->csis + DMA_INT_SRC);
++			if (a & BIT(4)) { over++; last_over = us; }
++			if (d & 0xf) { dline++; last_dline = us; }
++			/* log only bits not seen before in this frame */
++			if (((a & ~s0) | (b & ~s1) | (d & ~sd)) && n < ARRAY_SIZE(ev))
++				ev[n++] = (struct tev){ us, a, b, d, readl(c->csis + DMA_ACT_CTRL(0)) };
++			s0 |= a; s1 |= b; sd |= d;
++			udelay(3);
++		}
++		rep(c, "trace counts over 40 ms: overflow seen %d times (last at %d us), DMA line ends %d (last at %d us)",
++		    over, last_over, dline, last_dline);
++	}
++	rep(c, "trace of one frame (us after frame start; SRC0 bit 4 = overflow, SRC1 bit 0 = line %d reached, DMA bit 12 = error, bit 16 = abort):",
++	    FRONT_H * 14 / 20);
++	for (int i = 0; i < n; i++)
++		rep(c, "  %6u us: INT_SRC0 0x%08x INT_SRC1 0x%08x DMA_INT_SRC 0x%08x DMA0_ACT 0x%08x",
++		    ev[i].us, ev[i].src0, ev[i].src1, ev[i].dsrc, ev[i].act);
++}
++
++static void csis_dump(struct wcam *c)
++{
++	static const u16 off[] = { 0x0, 0x4, 0x8, 0x10, 0x14, 0x18, 0x1c, 0x40, 0x44, 0x48, 0x50, 0x54,
++		0x58, 0x60, 0x64, 0x68, 0x70, 0x74, 0x78, 0x100, 0x104, 0x108, 0x10c, 0x110, 0x700, 0x704,
++		0x1000, 0x1004, 0x1008, 0x1010, 0x1030, 0x1034, 0x1040, 0x1050, 0x1054, 0x1100, 0x1200,
++		0x1300, 0x1400, 0x1404, 0x1408, 0x140c, 0x1410, 0x1414, 0x1418, 0x141c };
++	char line[200];
++	int o = 0;
++
++	rep(c, "CSIS1 register dump (offset=value):");
++	for (int i = 0; i < ARRAY_SIZE(off); i++) {
++		o += scnprintf(line + o, sizeof(line) - o, " %03x=%08x", off[i], readl(c->csis + off[i]));
++		if ((i % 6) == 5 || i == ARRAY_SIZE(off) - 1) {
++			rep(c, " %s", line);
++			o = 0;
++		}
++	}
++	rep(c, "DMA common: %08x %08x %08x %08x %08x %08x", readl(c->dmac), readl(c->dmac + 4),
++	    readl(c->dmac + 8), readl(c->dmac + 0xc), readl(c->dmac + 0x10), readl(c->dmac + 0x14));
++}
++
++/* what the DMA wrote: last changed byte, and BGGR channel averages */
++static void frame_stats(struct wcam *c, int packed)
++{
++	const u8 *b = c->keep;
++	size_t last = c->frame_len;
++	u64 sum[4] = { 0 }, n[4] = { 0 };
++	u32 mn = 0xffff, mx = 0;
++
++	rep(c, "frame kept: DMA wrote %zu bytes (expected %d for 16 bit, %d for PACK12: 10-bit pixels in 12-bit slots)%s",
++	    last, FRONT_W * FRONT_H * 2, FRONT_W * FRONT_H * 3 / 2,
++	    last > (size_t)FRONT_W * FRONT_H * 2 ? " OVER THE FRAME SIZE" : "");
++	if (!last || packed)
++		return;
++	for (int y = 0; y < FRONT_H; y++)
++		for (int x = 0; x < FRONT_W; x += 3) {
++			size_t o = ((size_t)y * FRONT_W + x) * 2;
++			u32 p;
++			int ch;
++
++			if (o + 2 > last)
++				break;
++			p = b[o] | b[o + 1] << 8;
++			ch = (y & 1) * 2 + (x & 1);
++			sum[ch] += p; n[ch]++;
++			mn = min(mn, p); mx = max(mx, p);
++		}
++	rep(c, "frame: pixel min %u max %u, averages B %llu  G1 %llu  G2 %llu  R %llu (of 1023 if 10 bit)",
++	    mn, mx, n[0] ? sum[0] / n[0] : 0, n[1] ? sum[1] / n[1] : 0,
++	    n[2] ? sum[2] / n[2] : 0, n[3] ? sum[3] / n[3] : 0);
++	{
++		/* brightness histogram, 16 bins over 0..1023 (green pixels) */
++		u32 h[16] = { 0 };
++		char line[160];
++		int o = 0;
++
++		for (int y = 0; y < FRONT_H; y += 2)
++			for (int x = 1; x < FRONT_W; x += 4) {
++				size_t q = ((size_t)y * FRONT_W + x) * 2;
++				u32 p;
++
++				if (q + 2 > last)
++					break;
++				p = (b[q] | b[q + 1] << 8) >> 6;
++				h[min(p, 15u)]++;
++			}
++		for (int i = 0; i < 16; i++)
++			o += scnprintf(line + o, sizeof(line) - o, " %u", h[i]);
++		rep(c, "frame: green histogram (16 bins of 64 levels):%s", line);
++	}
++}
++
++/* Measurement only (all reads): the path the CSIS DMA writes through.
++ * CAM -> LHS_AXI_D0/D1_CAM -> BUSC (LHM_AXI_D0/D1_CAM) -> MIF/DRAM.
++ * Samsung raises INT_CAM / CAM / INT / MIF DVFS when a sensor starts
++ * (fimc-is-device-sensor_v2.c, front_preview: MIF 1014 MHz); we have no
++ * DVFS, so these show what the bootloader left. Read-only. */
++static void bus_report(struct wcam *c)
++{
++	u32 pll = readl(c->cmu_mif + 0x100);
++	u32 p = (pll >> 8) & 0x3f, m = (pll >> 16) & 0x3ff, s = pll & 7;
++
++	rep(c, "MIF: PLL_MIF CON0 0x%08x (enable %u, P %u M %u S %u) = %llu MHz from 26 MHz, DIV_BUSD 0x%08x DIV_PRE 0x%08x MUX_DDRPHY2X 0x%08x",
++	    pll, pll >> 31, p, m, s, p ? 26ULL * m / p / (1u << s) : 0,
++	    readl(c->cmu_mif + 0x1800), readl(c->cmu_mif + 0x1810), readl(c->cmu_mif + 0x1000));
++	rep(c, "BUSC: CMU_TOP BUSC_BUS clock %lu Hz; BUSC_BUS_USER mux 0x%08x, LHM_AXI_D0_CAM gate 0x%08x QCH 0x%08x, LHM_AXI_D1_CAM gate 0x%08x QCH 0x%08x",
++	    c->busc_bus ? clk_get_rate(c->busc_bus) : 0, readl(c->cmu_busc + 0x140),
++	    readl(c->cmu_busc + 0x2070), readl(c->cmu_busc + 0x3040),
++	    readl(c->cmu_busc + 0x207c), readl(c->cmu_busc + 0x304c));
++	/* CMU_TOP 0x15A80000 (Samsung cmucal-sfr.c): MUX_CLKCMU_BUSC_BUS 0x100c
++	 * (parents 0 PLL_SHARED4, 1 SHARED0/4, 2 SHARED1/4, 3 SHARED2/2,
++	 * 4 CP2AP_MIF/2), DIV_CLKCMU_BUSC_BUS 0x180c, GATE 0x2014; PLL_SHAREDn
++	 * CON0 at 0x120 + 0x20*n. Read-only. */
++	{
++		u32 mux = readl(c->cmu_top + 0x100c), div = readl(c->cmu_top + 0x180c);
++		u32 sh[5];
++		unsigned long long mhz[5];
++
++		for (int i = 0; i < 5; i++) {
++			u32 v = readl(c->cmu_top + 0x120 + 0x20 * i);
++			u32 pp = (v >> 8) & 0x3f, mm = (v >> 16) & 0x3ff, ss = v & 7;
++
++			sh[i] = v;
++			mhz[i] = pp ? 26ULL * mm / pp / (1u << ss) : 0;
++		}
++		rep(c, "CMU_TOP: MUX_BUSC_BUS 0x%08x (sel %u), DIV_BUSC_BUS 0x%08x (ratio %u), GATE_BUSC_BUS 0x%08x",
++		    mux, mux & 7, div, (div & 0xf) + 1, readl(c->cmu_top + 0x2014));
++		rep(c, "CMU_TOP: PLL_SHARED0..4 CON0 0x%08x 0x%08x 0x%08x 0x%08x 0x%08x = %llu %llu %llu %llu %llu MHz",
++		    sh[0], sh[1], sh[2], sh[3], sh[4], mhz[0], mhz[1], mhz[2], mhz[3], mhz[4]);
++	}
++}
++
++/* The real speed of the CAM block's clock.
++ *
++ * Found by decoding the 1109 raw frame: every stored line is 880 pixels
++ * (1328 bytes) instead of 1632; the first ~232 pixels are intact, after that
++ * only 46 % of the sensor's bytes arrive and the RAW10 5-byte groups lose
++ * their phase (values 0x3fc/0x333/0x0cf = MSB/LSB bytes mixed up). So bytes
++ * are lost INSIDE the receiver, before unpacking, before the DMA: the
++ * receiver's FIFO overflows (ERR_OVER from the first line) because its
++ * clock is slower than the sensor's data. Sensor: 2 lanes x 719.3 Mbit/s
++ * = 143.9 Mpixel/s; 46.3 % of that = 66.6 Mpixel/s = 533 MHz / 8.
++ *
++ * CSIS1/DMA run from CLKCMU_CAM_BUS (Samsung cmucal-node.c: ACLK_CSIS1 <-
++ * MUX_CLKCMU_CAM_BUS_USER). In CMU_TOP that clock is MUX 0x1014 -> GATE
++ * 0x201c -> DIV 0x1814 (4 bits). Our "533 MHz" log line read the GATE, the
++ * stage before the divider. Samsung raises this clock at every camera
++ * start through its power firmware (fimc-is-device-sensor_v2.c
++ * pm_qos_add_request(PM_QOS_CAM_THROUGHPUT) -> cal_dfs_set_rate ->
++ * exynos_acpm_set_rate); mainline never asks, so it stays at the
++ * firmware's camera-off level.
++ *
++ * Here: only the mux and divider, no voltage. Values are Samsung's own for
++ * the VDD_INT levels (cmucal-vclklut.c vddi_l3/l2_lut_params, CAM_BUS
++ * entries): step 0 = mux 3 (PLL_SHARED4/2 = 333 MHz) div 2 = 166.5 MHz
++ * (Samsung's value at the LOWEST VDD_INT level), step 1 = mux 3 div 1 =
++ * 333 MHz (level 2, the level the phone's BUSC clock is at). */
++static unsigned long long shared_mhz(struct wcam *c, int n)
++{
++	u32 v = readl(c->cmu_top + 0x120 + 0x20 * n);
++	u32 p = (v >> 8) & 0x3f, m = (v >> 16) & 0x3ff, sdiv = v & 7;
++
++	return p ? 26ULL * m / p / (1u << sdiv) : 0;
++}
++
++static unsigned long long cam_bus_khz(struct wcam *c, u32 mux, u32 div)
++{
++	static const u8 pll[4] = { 0, 1, 2, 4 }, pdiv[4] = { 4, 4, 2, 2 };
++
++	return shared_mhz(c, pll[mux & 3]) * 1000 / pdiv[mux & 3] / ((div & 0xf) + 1);
++}
++
++static void cam_bus_report(struct wcam *c, const char *when)
++{
++	u32 mux = readl(c->cmu_top + 0x1014), div = readl(c->cmu_top + 0x1814);
++	unsigned long long k = cam_bus_khz(c, mux, div);
++
++	rep(c, "CAM_BUS real clock %s: %llu.%03llu MHz (CMU_TOP MUX 0x1014 = 0x%08x sel %u, DIV 0x1814 = 0x%08x ratio %u, GATE 0x201c = 0x%08x); the sensor sends 143.9 Mpixel/s",
++	    when, k / 1000, k % 1000, mux, mux & 3, div, (div & 0xf) + 1, readl(c->cmu_top + 0x201c));
++}
++
++static void cam_bus_others(struct wcam *c)
++{
++	rep(c, "CMU_TOP other camera clocks: TPU0 mux 0x%08x div 0x%08x, TPU1 mux 0x%08x div 0x%08x, VRA mux 0x%08x div 0x%08x, ISPHQ mux 0x%08x div 0x%08x",
++	    readl(c->cmu_top + 0x1018), readl(c->cmu_top + 0x1818), readl(c->cmu_top + 0x101c),
++	    readl(c->cmu_top + 0x181c), readl(c->cmu_top + 0x1020), readl(c->cmu_top + 0x1820),
++	    readl(c->cmu_top + 0x108c), readl(c->cmu_top + 0x188c));
++}
++
++static void cam_top_write(struct wcam *c, u32 off, u32 mask, u32 val)
++{
++	u32 v = readl(c->cmu_top + off);
++
++	writel((v & ~mask) | val, c->cmu_top + off);
++	readl_poll_timeout_atomic(c->cmu_top + off, v, !(v & BIT(16)), 1, 2000);   /* BUSY */
++}
++
++/* step 0: 166.5 MHz (Samsung VDD_INT L3), step 1: 333 MHz (L2), step 2:
++ * 266.5 MHz (SHARED0/4 /2: what TurboCE's rear receiver ran at without
++ * errors; the rear link carries ~3x the front's data); never slower than
++ * what is there */
++static const u32 cam_smux[4] = { 3, 3, 0, 0 }, cam_sdiv[4] = { 1, 0, 1, 0 };
++
++/* step 3: 533 MHz (SHARED0/4, Samsung's CAM_BUS value at the top VDD_INT
++ * level). Only while the INT domain is at its top level (rear_int_raise). */
++static void cam_bus_force(struct wcam *c, int step, const char *why)
++{
++	cam_top_write(c, 0x1814, 0xf, 0xf);
++	cam_top_write(c, 0x1014, 0x3, cam_smux[step]);
++	cam_top_write(c, 0x1814, 0xf, cam_sdiv[step]);
++	cam_bus_report(c, why);
++}
++
++static void cam_bus_set(struct wcam *c, int step)
++{
++	const u32 *smux = cam_smux, *sdiv = cam_sdiv;
++	u32 mux = readl(c->cmu_top + 0x1014), div = readl(c->cmu_top + 0x1814);
++	unsigned long long now = cam_bus_khz(c, mux, div);
++	unsigned long long want = cam_bus_khz(c, smux[step], sdiv[step]);
++
++	if (!c->cam_clk_saved) {
++		c->cam_mux0 = mux;
++		c->cam_div0 = div;
++		c->cam_clk_saved = 1;
++	}
++	if (now >= want) {
++		rep(c, "CAM_BUS already at %llu kHz, target %llu kHz: left alone", now, want);
++		return;
++	}
++	/* slow side first: big divider, then the mux, then the final divider */
++	cam_top_write(c, 0x1814, 0xf, 0xf);
++	cam_top_write(c, 0x1014, 0x3, smux[step]);
++	cam_top_write(c, 0x1814, 0xf, sdiv[step]);
++	cam_bus_report(c, step == 1 ? "set to Samsung's VDD_INT level-2 value" : step == 2 ? "set for the rear camera" :
++		       "set to Samsung's lowest-level value");
++}
++
++static void cam_bus_restore(struct wcam *c)
++{
++	if (!c->cam_clk_saved)
++		return;
++	cam_top_write(c, 0x1814, 0xf, 0xf);
++	cam_top_write(c, 0x1014, 0x3, c->cam_mux0 & 3);
++	cam_top_write(c, 0x1814, 0xf, c->cam_div0 & 0xf);
++	c->cam_clk_saved = 0;
++	cam_bus_report(c, "restored");
++}
++
++/* Samsung writes on the camera's way to memory that mainline never does
++ * (deep pass after build 1209). All register writes, no PMIC/voltage:
++ *  1. BTS (drivers/bts/bts-exynos8895.c, run by Samsung at boot and resume,
++ *     BS_DEFAULT): trex QoS of the CAM0/CAM1 bus ports 0x15040000/0x15050000
++ *     = priority 0xA, 16 reads/16 writes in flight, timeouts r 0xc w 0x6
++ *     (cal_bts8895.c bts_setqos), and the BUSC slave nodes M0..M3
++ *     0x15162000.. qmax read 0x18 / write 0x6 (exynos_bts_mif_update).
++ *  2. SYSMMU_CAM0 CFG QoS override 15 (dts qos = <15>, exynos-iommu.c
++ *     __sysmmu_init_config: CFG_QOS_OVRRIDE | CFG_QOS(15)).
++ *  3. SYSREG_CAM BUS_COMPONENT_DRCG2_EN 0x12C20200 = 0xffffffff
++ *     (pmucal_system_exynos8895.h pmucal_lpm_init).
++ *  4. QE of 3AA / ISPHQ (fimc-is-hw-chain.c fimc_is_hw_ischain_qe_cfg),
++ *     pd_isphq is on here; ISPLP's QEs skipped (pd_isplp stays off).
++ *  5. No CPU idle while the camera runs (resourcemgr cpuidle_pause()).
++ * Every old value is logged. */
++static void trex_qos(struct wcam *c, void __iomem *b, const char *name)
++{
++	rep(c, "BTS %s before: CON 0x%08x TIMEOUT 0x%08x RCON 0x%08x WCON 0x%08x RMO 0x%x WMO 0x%x RMAX 0x%x WMAX 0x%x RFULL 0x%x WFULL 0x%x RBUSY 0x%x WBUSY 0x%x",
++	    name, readl(b + 0x0), readl(b + 0x10), readl(b + 0x20), readl(b + 0x40),
++	    readl(b + 0x24), readl(b + 0x44), readl(b + 0x34), readl(b + 0x54),
++	    readl(b + 0x2c), readl(b + 0x4c), readl(b + 0x30), readl(b + 0x50));
++	writel(0x10, b + 0x24);          /* TREX_RBLOCK_UPPER = rmo */
++	writel(0x10, b + 0x44);          /* TREX_WBLOCK_UPPER = wmo */
++	writel(0xffff, b + 0x34);        /* *_MAX: set_mo(0) */
++	writel(0xffff, b + 0x54);
++	writel(0xffff, b + 0x2c);        /* *_FULL */
++	writel(0xffff, b + 0x4c);
++	writel(0xffff, b + 0x30);        /* *_BUSY */
++	writel(0xffff, b + 0x50);
++	writel(0x6 | (0xc << 16), b + 0x10);         /* TIMEOUT w | r << 16 */
++	writel((1 << 8) | (0xA << 12), b + 0x20);    /* RCON: QoS override, prio 0xA */
++	writel((1 << 8) | (0xA << 12), b + 0x40);    /* WCON */
++	writel((1 << 20) | 1, b + 0x0);              /* CON: timeout on, enable */
++	rep(c, "BTS %s now: CON 0x%08x TIMEOUT 0x%08x RCON 0x%08x WCON 0x%08x RMO 0x%x WMO 0x%x",
++	    name, readl(b + 0x0), readl(b + 0x10), readl(b + 0x20), readl(b + 0x40),
++	    readl(b + 0x24), readl(b + 0x44));
++}
++
++static void samsung_bus_setup(struct wcam *c)
++{
++	u32 v;
++	int i;
++
++	trex_qos(c, c->bts_cam[0], "CAM0");
++	trex_qos(c, c->bts_cam[1], "CAM1");
++	for (i = 0; i < 4; i++) {
++		rep(c, "BTS SN_BUSC_M%d qmax before r 0x%x w 0x%x", i,
++		    readl(c->sn_busc[i] + 0x50), readl(c->sn_busc[i] + 0x54));
++		writel(0x18, c->sn_busc[i] + 0x50);
++		writel(0x6, c->sn_busc[i] + 0x54);
++	}
++	v = readl(c->mmu + 0x4);
++	writel(v | BIT(11) | (0xf << 7), c->mmu + 0x4);
++	rep(c, "SYSMMU_CAM0 CFG 0x%08x -> 0x%08x (QoS override 15)", v, readl(c->mmu + 0x4));
++	/* Samsung pmucal cam_on: BUS_COMPONENT_DRCG_EN at 0x12C20000 + 0x200.
++	 * Build 1218 used the 0x12C21000 mapping by mistake (= 0x12C21200,
++	 * no register there -> synchronous external abort). */
++	v = readl(c->sysreg_bus + 0x200);
++	writel(0xffffffff, c->sysreg_bus + 0x200);
++	rep(c, "SYSREG_CAM 0x12C20200 BUS_COMPONENT_DRCG_EN 0x%08x -> 0x%08x", v, readl(c->sysreg_bus + 0x200));
++	/* QE 3AA/ISPHQ (Samsung fimc_is_hw_ischain_qe_cfg) limit the 3AA/ISP
++	 * masters, which we don't run; not on the CSIS DMA path, left alone. */
++	cpu_latency_qos_add_request(&c->cpu_qos, 0);
++	rep(c, "CPU idle off while the camera runs (Samsung cpuidle_pause)");
++}
++
++static int front_capture(struct wcam *c, int coarse, int gain, int only)
++{
++	struct meas m;
++	int ret, best = -1, best_score = -1;
++	const struct dma_var *dv;
++
++	sm = &smodes[0];
++	c->rep_n = 0;
++	if (c->rep)
++		c->rep[0] = 0;
++	rep(c, "front capture: exposure %d, gain %d, DMA settings %s", coarse, gain,
++	    only >= 0 ? dma_vars[only].name : "all (finds one that stores whole frames)");
++
++	if (!c->buf) {
++		c->buf_len = 8 << 20;           /* frame is 4 MB; spare room catches overruns */
++		c->buf = dma_alloc_coherent(c->dev, c->buf_len, &c->buf_dma, GFP_KERNEL);
++		if (!c->buf) {
++			rep(c, "no 8 MB DMA buffer below 4 GB");
++			return -ENOMEM;
++		}
++	}
++	if (!c->keep)
++		c->keep = vzalloc(8 << 20);
++	if (!c->keep)
++		return -ENOMEM;
++	rep(c, "buffer at 0x%llx (%zu bytes)", (u64)c->buf_dma, c->buf_len);
++	memset(c->buf, FILL, c->buf_len);
++	c->frame_len = 0;
++	c->frame_packed = 0;
++	memset(c->keep, 0, 8 << 20);
++
++	ret = front_power_on(c);
++	if (!ret) {
++		front_identify(c);
++		if (c->front_chip != 0x3081) {
++			rep(c, "front sensor is not the S5K3H1 (%s): stop", c->front_id);
++			ret = -ENODEV;
++		}
++	}
++	if (ret)
++		goto out_sensor;
++
++	ret = clk_prepare_enable(c->cam_bus);
++	rep(c, "CMU_TOP CAM_BUS gate (before the divider): %lu Hz (%d)", clk_get_rate(c->cam_bus), ret);
++	if (ret)
++		goto out_sensor;
++	cam_bus_report(c, "as found");
++	cam_bus_others(c);
++	cam_bus_set(c, 0);
++	ret = pd_cam_on(c);
++	if (ret)
++		goto out_clk;
++	cmu_cam_setup(c);
++	sysmmu_check(c);
++	bus_report(c);
++	ret = isphq_power(c, 1);
++	if (ret)
++		goto out_pd;
++	samsung_bus_setup(c);
++	route_front(c, 1);
++	bns_start(c, FRONT_W, FRONT_H);
++	phy_csis1(c, 1);
++
++	rep(c, "CSIS1: VERSION 0x%08x, CMN_CTRL 0x%08x, PHY_STATUS 0x%08x",
++	    readl(c->csis + CSIS_VERSION), readl(c->csis + CSIS_CMN_CTRL), readl(c->csis + PHY_STATUS));
++	rep(c, "CSIS1: DMA0 SKIP 0x%08x ACT_FMT 0x%08x ACT_SKIP 0x%08x CMN_CTRL 0x%08x CLK_CTRL 0x%08x, DMA common CLK_CTRL 0x%08x AXI_PRI 0x%08x",
++	    readl(c->csis + 0x1008), readl(c->csis + 0x1034), readl(c->csis + 0x1038),
++	    readl(c->csis + DMA_CMN_CTRL), readl(c->csis + CSIS_CLK_CTRL),
++	    readl(c->dmac + 0x14), readl(c->dmac + 0x4));
++	ret = csis_reset(c);
++	rep(c, "CSIS1: software reset %s", ret ? "TIMED OUT" : "ok");
++	dv = &dma_vars[only >= 0 ? only : 0];
++	csis_setup(c, FRONT_W, FRONT_H, sm->settle, 2, dv);
++	rep(c, "CSIS1 set: CMN_CTRL 0x%08x PHY_CMN_CTRL 0x%08x ISP_CONFIG0 0x%08x RESOL0 0x%08x",
++	    readl(c->csis + CSIS_CMN_CTRL), readl(c->csis + PHY_CMN_CTRL),
++	    readl(c->csis + ISP_CONFIG(0)), readl(c->csis + ISP_RESOL(0)));
++	rep(c, "CSIS1 set: DMA0 CTRL 0x%08x FMT 0x%08x RESOL 0x%08x ADDR1 0x%08x, DMA common 0x%08x 0x%08x 0x%08x 0x%08x",
++	    readl(c->csis + DMA_CTRL(0)), readl(c->csis + DMA_FMT(0)), readl(c->csis + DMA_RESOL(0)),
++	    readl(c->csis + DMA_ADDR(0, 0)), readl(c->dmac + 0), readl(c->dmac + 8),
++	    readl(c->dmac + 0xc), readl(c->dmac + 0x10));
++
++	/* one run per sensor mode: sensor off, receiver reset + set up for the
++	 * mode's size, sensor on, ~8 frames */
++	for (int mi = 0; mi < 2; mi++) {
++		int score;
++		size_t lb;
++
++		sm = &smodes[0];
++		rep(c, "---- %s, run %d ----", sm->name, mi + 1);
++		if (mi) {
++			cam_bus_set(c, 1);
++			csis_stop(c);
++			csis_reset(c);
++			bns_start(c, FRONT_W, FRONT_H);
++			csis_setup(c, FRONT_W, FRONT_H, sm->settle, 2, dv);
++		}
++		lb = dv->packed ? FRONT_W * 3 / 2 : FRONT_W * 2;
++		memset(c->buf, FILL, c->buf_len);
++		ret = sensor_start(c, coarse, gain, dv->slow);
++		if (ret)
++			break;
++		trace_frame(c);
++		measure(c, (dv->slow ? 540 : 270) * 30 / sm->fps, mi == 0, &m);
++		csis_dump(c);
++		bns_report(c, "after the frames");
++		rep(c, "%s: DMA frame ends %d, starts %d, errors %d, aborts %d; receiver frame ends %d, overflow %d; stored %zu bytes (%zu lines of %zu bytes); DMA_ERR_CODE 0x%08x",
++		    sm->name, m.dma_end, m.dma_start, m.dma_err, m.dma_abort, m.csis_end, m.over,
++		    m.bytes, m.bytes / lb, lb, readl(c->csis + DMA_ERR_CODE));
++		sensor_stop(c);
++		msleep(80 * 30 / sm->fps);      /* frame in flight */
++		m.bytes = dma_written(c);
++		{
++			size_t eb = region_written((u8 *)c->buf + EMB_OFF, c->buf_len - EMB_OFF);
++			const u8 *e = (u8 *)c->buf + EMB_OFF;
++
++			rep(c, "embedded data (DMA2, ch2 EMB8): %zu bytes stored, DMA2 ACT 0x%08x FMT 0x%08x; first bytes %*ph",
++			    eb, readl(c->csis + DMA_ACT_CTRL(2)), readl(c->csis + 0x1234), 32, e);
++		}
++		/* rank by whole frames, then by share of the frame stored */
++		score = m.dma_end * 100000 + (int)(m.bytes * 1000 / (lb * FRONT_H));
++		if (score > best_score && m.bytes) {
++			best_score = score;
++			best = mi;
++			memcpy(c->keep, c->buf, min(m.bytes, (size_t)EMB_OFF));
++			c->frame_len = min(m.bytes, (size_t)EMB_OFF);
++			c->frame_packed = dv->packed;
++			c->frame_w = FRONT_W;
++			c->frame_h = FRONT_H;
++		}
++		if (m.dma_end)          /* whole frames: no need for the faster step */
++			break;
++	}
++	if (best >= 0)
++		rep(c, "kept the frame of run %d", best + 1);
++	memset(c->buf, 0, c->buf_len);
++
++	csis_stop(c);
++	phy_csis1(c, 0);
++	bns_stop(c);
++	route_front(c, 0);
++	isphq_power(c, 0);
++out_pd:
++	if (cpu_latency_qos_request_active(&c->cpu_qos))
++		cpu_latency_qos_remove_request(&c->cpu_qos);
++	pd_cam_off(c);
++out_clk:
++	cam_bus_restore(c);
++	clk_disable_unprepare(c->cam_bus);
++out_sensor:
++	front_power_off(c);
++	frame_stats(c, c->frame_packed);
++	sm = &smodes[0];
++	if (!ret && best_score < 100000)
++		ret = -ETIMEDOUT;
++	rep(c, "front capture done: %s", ret ? "no whole frame" : "whole frames stored");
++	return ret;
++}
++
++/* ---- live view ------------------------------------------------------------
++ * The same start sequence as the capture test (which stores whole frames
++ * since the CAM_BUS clock fix), but the sensor shows the real image and is
++ * left running. The DMA's frame pointer walks its 8 address slots, which
++ * point at two buffers in turn, so one buffer always holds a finished
++ * frame. A reader asks "live_info" (which also picks that buffer) and then
++ * reads "live". If nobody asks for 3 s the camera is switched off. */
++static void shot_free(struct wcam *c);
++static void front_stream_off(struct wcam *c, const char *why)
++{
++	if (c->streaming != 1)
++		return;
++	c->streaming = 0;
++	sm = &smodes[0];
++	shot_free(c);
++	c->af_ok = 0;
++	sensor_stop(c);
++	msleep(40);
++	csis_stop(c);
++	phy_csis1(c, 0);
++	bns_stop(c);
++	route_front(c, 0);
++	isphq_power(c, 0);
++	if (cpu_latency_qos_request_active(&c->cpu_qos))
++		cpu_latency_qos_remove_request(&c->cpu_qos);
++	pd_cam_off(c);
++	cam_bus_restore(c);
++	clk_disable_unprepare(c->cam_bus);
++	front_power_off(c);
++	c->two_buf = 0;
++	if (c->buf)
++		memset(c->buf, 0, c->buf_len);            /* no picture stays behind */
++	rep(c, "live view off (%s)", why);
++}
++
++static struct i2c_adapter *adapter_from(struct device *dev, const char *prop);
++
++/* ---- front lens motor: AK7372 on hsi2c_28, address 0x0C ------------------
++ * Samsung fimc-is-actuator-ak7372.c: 8-bit registers; 0x03 = product id
++ * (0x0C), position is 9 bit (0 = far, 511 = near): reg 0x00 = bits 8..1,
++ * reg 0x01 bit 7 = bit 0; start = position 120, 10 ms, then reg 0x02 = 0
++ * ("go active mode"). Its supply (LDO16, 2.8 V) is part of front_power_on. */
++#define AF_ADDR 0x0C
++static int af_write(struct wcam *c, u8 reg, u8 val)
++{
++	u8 b[2] = { reg, val };
++	struct i2c_msg m = { .addr = AF_ADDR, .flags = 0, .len = 2, .buf = b };
++
++	return c->af_bus && i2c_transfer(c->af_bus, &m, 1) == 1 ? 0 : -EIO;
++}
++
++static int af_position(struct wcam *c, int pos)
++{
++	int ret;
++
++	pos = clamp(pos, 0, 511);
++	ret = af_write(c, 0x00, pos >> 1);
++	if (!ret)
++		ret = af_write(c, 0x01, (pos & 1) << 7);
++	if (!ret)
++		c->af_pos = pos;
++	return ret;
++}
++
++/* AK7372 (front) and AK7371 (rear) work the same way (Samsung's
++ * actuator-ak7372.c / -ak7371.c): id at 0x03, position 120, 10 ms, active */
++static int af_start(struct wcam *c, struct i2c_adapter *bus, const char *name)
++{
++	u8 reg = 0x03, id = 0;
++	struct i2c_msg m[2] = {
++		{ .addr = AF_ADDR, .flags = 0, .len = 1, .buf = &reg },
++		{ .addr = AF_ADDR, .flags = I2C_M_RD, .len = 1, .buf = &id },
++	};
++	int ret;
++
++	c->af_bus = bus;
++	if (i2c_transfer(bus, m, 2) != 2) {
++		rep(c, "lens motor %s: no answer at 0x%02x", name, AF_ADDR);
++		return 0;
++	}
++	ret = af_position(c, 120);
++	mdelay(10);
++	if (!ret)
++		ret = af_write(c, 0x02, 0x00);
++	rep(c, "lens motor %s: id 0x%02x, start position 120, active mode %s", name, id, ret ? "FAILED" : "ok");
++	return !ret;
++}
++
++static void af_init(struct wcam *c)
++{
++	c->af_ok = 0;
++	if (IS_ERR_OR_NULL(c->abus))
++		c->abus = adapter_from(c->dev, "wawa,front-af-i2c");   /* its bus may come up after us */
++	if (IS_ERR_OR_NULL(c->abus)) {
++		rep(c, "lens motor: no bus in the device tree");
++		return;
++	}
++	c->af_ok = af_start(c, c->abus, "AK7372 (id 0x0c)");
++}
++
++static int front_stream_on(struct wcam *c, int coarse, int gain)
++{
++	int ret;
++
++	if (c->streaming)
++		return 0;
++	sm = &smodes[0];
++	c->rep_n = 0;
++	if (c->rep)
++		c->rep[0] = 0;
++	rep(c, "live view on: exposure %d lines, gain %d/32", coarse, gain);
++	if (!c->buf) {
++		c->buf_len = 8 << 20;
++		c->buf = dma_alloc_coherent(c->dev, c->buf_len, &c->buf_dma, GFP_KERNEL);
++		if (!c->buf)
++			return -ENOMEM;
++	}
++	memset(c->buf, 0, c->buf_len);
++	c->step = "sensor power and id";
++	ret = front_power_on(c);
++	if (!ret) {
++		front_identify(c);
++		if (c->front_chip != 0x3081)
++			ret = -ENODEV;
++	}
++	if (ret)
++		goto out_sensor;
++	c->step = "receiver clock";
++	ret = clk_prepare_enable(c->cam_bus);
++	if (ret)
++		goto out_sensor;
++	cam_bus_report(c, "as found");
++	cam_bus_set(c, 2);     /* 266.5 MHz as for the rear: the full-size photo mode sends 294.7 Mpixel/s and the receiver takes about 2 pixels per clock */
++	c->step = "camera block power";
++	ret = pd_cam_on(c);
++	if (ret)
++		goto out_clk;
++	cmu_cam_setup(c);
++	c->step = "ISP block power";
++	ret = isphq_power(c, 1);
++	if (ret)
++		goto out_pd;
++	samsung_bus_setup(c);
++	route_front(c, 1);
++	bns_start(c, FRONT_W, FRONT_H);
++	phy_csis1(c, 1);
++	ret = csis_reset(c);
++	c->two_buf = 1;
++	csis_setup(c, FRONT_W, FRONT_H, sm->settle, 2, &dma_vars[1]);
++	c->test_pattern = 0;
++	c->step = "sensor settings and stream on";
++	ret = sensor_start(c, coarse, gain, 0);
++	if (ret) {
++		csis_stop(c);
++		phy_csis1(c, 0);
++		bns_stop(c);
++		route_front(c, 0);
++		isphq_power(c, 0);
++		goto out_pd;
++	}
++	{
++		/* Samsung (sensor_3h1_cis_get_min/max_analog_gain) reads the gain range
++		   from the sensor and never writes outside it */
++		u16 gmin = 0, gmax = 0;
++
++		sensor_read16(c->fbus, FRONT_ADDR, 0x0084, &gmin);
++		sensor_read16(c->fbus, FRONT_ADDR, 0x0086, &gmax);
++		c->gain_max = gmax >= 32 && gmax <= 4096 ? gmax : 0;
++		rep(c, "sensor analog gain range: %u..%u (32 = 1x)%s", gmin, gmax, c->gain_max ? "" : " (not plausible, ignored)");
++	}
++	af_init(c);
++	rep(c, "front live view: started");
++	c->live_coarse = coarse;
++	c->live_gain = gain;
++	c->streaming = 1;
++	c->live_off = 0;
++	c->live_j = jiffies;
++	schedule_delayed_work(&c->stream_wd, 2 * HZ);
++	return 0;
++out_pd:
++	if (cpu_latency_qos_request_active(&c->cpu_qos))
++		cpu_latency_qos_remove_request(&c->cpu_qos);
++	pd_cam_off(c);
++out_clk:
++	cam_bus_restore(c);
++	clk_disable_unprepare(c->cam_bus);
++out_sensor:
++	c->two_buf = 0;
++	front_power_off(c);
++	rep(c, "front live view: start FAILED (%d) at step: %s", ret, c->step);
++	return ret;
++}
++
++
++/* ---- full-size photo burst (front) ------------------------------------------
++ * Live view runs the sensor's small 2x2-binned mode. For a photo the sensor
++ * is switched to its full 3264x2448 mode (Samsung's mode 0, receiver settle
++ * 15), SHOT_KEEP frames are stored in their own buffers, and live view is
++ * started again. As measured in build 1024, the receiver is only ever
++ * changed while the sensor is not sending. */
++static void shot_free(struct wcam *c)
++{
++	for (int i = 0; i <= SHOT_KEEP; i++) {
++		if (c->shot[i]) {
++			memset(c->shot[i], 0, c->shot_len);       /* no picture stays behind */
++			dma_free_coherent(c->dev, c->shot_len, c->shot[i], c->shot_dma[i]);
++		}
++		c->shot[i] = NULL;
++	}
++	c->shot_n = 0;
++	c->shot_len = 0;
++}
++
++static int front_restart(struct wcam *c, const struct smode *m, int coarse, int gain)
++{
++	sensor_stop(c);
++	msleep(40);
++	csis_stop(c);
++	phy_csis1(c, 0);
++	bns_stop(c);
++	sm = m;
++	bns_start(c, m->w, m->h);
++	phy_csis1(c, 1);
++	csis_reset(c);
++	csis_setup(c, m->w, m->h, m->settle, 2, &dma_vars[1]);
++	return sensor_start(c, coarse, gain, 0);
++}
++
++static int front_shot(struct wcam *c, int coarse, int gain)
++{
++	const struct smode *full = &smodes[1];
++	size_t len = PAGE_ALIGN((size_t)full->w * 3 / 2 * full->h);
++	int ret, i, seen[8] = { 0 }, first = -1, n = 0;
++	u32 last = 99;
++	ktime_t t0 = ktime_get();
++
++	if (c->streaming != 1)
++		return -ENODEV;
++	c->rep_n = 0;
++	if (c->rep)
++		c->rep[0] = 0;
++	rep(c, "photo: start");
++	c->paf_n = 0;
++	if (c->shot_n) {
++		rep(c, "photo: the last photo's frames are still stored, not taking another");
++		return -EBUSY;
++	}
++	shot_free(c);
++	c->shot_len = len;
++	for (i = 0; i <= SHOT_KEEP; i++) {
++		c->shot[i] = dma_alloc_coherent(c->dev, len, &c->shot_dma[i], GFP_KERNEL);
++		if (!c->shot[i]) {
++			rep(c, "photo: no memory for frame buffer %d of %d (%zu bytes each)", i + 1, SHOT_KEEP + 1, len);
++			shot_free(c);
++			return -ENOMEM;
++		}
++		memset(c->shot[i], 0, len);
++	}
++	/* same exposure time in the full mode: its lines are shorter (line length 0x13D0 against 0x2970) */
++	coarse = clamp(coarse * 0x2970 / 0x13D0, 8, full->frame_lines - 0x1c);
++	c->shot_on = 1;
++	ret = front_restart(c, full, coarse, gain);
++	if (!ret) {
++		/* the DMA's frame pointer walks its 8 slots; when it reaches slot 7 the kept slots 2..6 are complete */
++		for (i = 0; i < 1500; i++) {
++			u32 ptr = (readl(c->csis + DMA_ACT_CTRL(0)) >> 2) & 7;
++
++			if (ptr != last) {
++				if (first < 0 && last != 99)
++					first = last;
++				if (last != 99)
++					seen[last] = 1;
++				last = ptr;
++				n++;
++			}
++			if (seen[6] && ptr == 7)
++				break;
++			usleep_range(1000, 1200);
++		}
++		rep(c, "photo: full size %dx%d, exposure %d lines, gain %d/32", full->w, full->h, coarse, gain);
++		rep(c, "photo: frame pointer started at slot %d, %d steps, ended at slot %u after %lld ms",
++		    first, n, last, ktime_ms_delta(ktime_get(), t0));
++		rep(c, "photo: receiver frames %u, INT_SRC0 0x%08x, DMA_INT_SRC 0x%08x, DMA_ERR 0x%08x",
++		    readl(c->csis + FRM_CNT(0)), readl(c->csis + CSIS_INT_SRC0), readl(c->csis + DMA_INT_SRC),
++		    readl(c->csis + DMA_ERR_CODE));
++		if (!(seen[2] && seen[3] && seen[4] && seen[5] && seen[6]))
++			ret = -ETIMEDOUT;
++	} else
++		rep(c, "photo: the sensor did not take the full-size settings");
++	c->shot_on = 0;
++	i = front_restart(c, &smodes[0], c->live_coarse, c->live_gain);
++	c->live_j = jiffies;
++	if (i) {
++		rep(c, "photo: live view did NOT come back (%d)", i);
++		front_stream_off(c, "live view lost after a photo");
++		shot_free(c);
++		return -EIO;
++	}
++	if (ret) {
++		rep(c, "photo: full-size burst FAILED (%d), live view is back", ret);
++		shot_free(c);
++		return ret;
++	}
++	c->shot_n = SHOT_KEEP;
++	c->shot_w = full->w;
++	c->shot_h = full->h;
++	rep(c, "photo: %d full-size frames stored, live view is back after %lld ms", SHOT_KEEP, ktime_ms_delta(ktime_get(), t0));
++	return 0;
++}
++
++static ssize_t shot_info_show(struct device *dev, struct device_attribute *a, char *buf)
++{
++	struct wcam *c = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%d %d %d\n", c->shot_n ? c->shot_w : 0, c->shot_n ? c->shot_h : 0, c->shot_n);
++}
++static DEVICE_ATTR_RO(shot_info);
++
++/* the kept frames one after the other, each shot_w * 3 / 2 * shot_h bytes */
++static ssize_t shot_read(struct file *f, struct kobject *kobj, const struct bin_attribute *a,
++			 char *buf, loff_t off, size_t count)
++{
++	struct wcam *c = dev_get_drvdata(kobj_to_dev(kobj));
++	size_t one;
++	ssize_t ret = 0;
++	int k;
++
++	mutex_lock(&c->lock);
++	one = (size_t)c->shot_w * 3 / 2 * c->shot_h;
++	k = one ? off / one : SHOT_KEEP;
++	if (c->shot_n && k < c->shot_n && c->shot[k + 1]) {
++		loff_t o = off - (loff_t)k * one;
++
++		ret = memory_read_from_buffer(buf, count, &o, c->shot[k + 1], one);
++	}
++	mutex_unlock(&c->lock);
++	return ret;
++}
++static const struct bin_attribute bin_attr_shot = __BIN_ATTR(shot, 0400, shot_read, NULL, 0);
++
++
++/* ===================== rear camera (build 2026-12-05) ===================
++ * Galaxy S8 rear camera = Samsung S5K2L2 (or Sony IMX333, dual-sourced)
++ * behind Samsung's 73C3 "companion" chip, which sits between the sensor and
++ * the receiver and needs its own firmware. Sources:
++ *  - Samsung dreamlte kernel: module-2l2.c / module-imx333.c (power order),
++ *    fimc-is-companion_c3.c + preprocessor-c3.c (SPI protocol, firmware
++ *    download, CRC check, ARM start), fimc-is-cis-2l2.c + -setB.h and
++ *    fimc-is-cis-imx333.c + -setA.h (sensor), actuator-ak7371.c (lens),
++ *    exynos8895-dreamlte_common.dtsi (supplies, pins, buses);
++ *  - TurboCE's mainline S8+ port (GPL-2.0), which streamed 2016x1512 RAW10
++ *    from the rear camera this way: same order and the same register values.
++ * Supplies: S2MPB02 LDO1/2/3/4/7/8/9/11/12/14/15/17 and BUCK2 at Samsung's
++ * values (BUCK2 0.8 V approved by the developer 2026-12-05 18:38), every write logged.
++ * Buses: sensor + companion on hsi2c_1 (0x2D / 0x1A, companion 0x3D), lens
++ * AK7371 on hsi2c_2 (0x0C), companion firmware over SPI1 (cs gpc3-5).
++ * Receiver: CSIS0 (4 lanes) with its own D-PHY (PMU 0x70c, SYSREG reset
++ * bit 0), DMA0 packed RAW10, two frame buffers. The companion firmware
++ * (Samsung's, from the phone's own Android 9 firmware) is read from
++ * /system/lib/firmware/camera/. */
++#include "wawa-cam-rear-setfiles.h"
++
++#define REAR_2L2        0x2D
++#define REAR_IMX        0x1A
++#define C3_ADDR         0x3D
++#define REAR_W          2016
++#define REAR_H          1512
++#define REAR_LIVE_B     (9u << 19)              /* 4.5 MB: second frame buffer (frame = 4572288 bytes) */
++#define PMU_MIPI_CSIS0  0x70c                   /* m4s4 PHY of CSIS0 (never 0x710: display) */
++#define C3_FW_2L2       "camera/companion_fw_2l2_3h1.bin"
++#define C3_FW_IMX       "camera/companion_fw_imx333_3h1.bin"
++
++/* BUCK2 = companion core 0.8 V: B2CTRL1 0x0d (bits 7:6 = on), B2CTRL2 0x0e
++ * (400 mV + 6.25 mV steps: 0x40 = 800 mV), s2mpb02-private.h/-regulator.c */
++static int pb02_buck2(struct wcam *c, int on)
++{
++	u8 c1 = 0, c2 = 0, n1, n2;
++	int ret = 0;
++
++	if (pb02_read(c, 0x0d, &c1) || pb02_read(c, 0x0e, &c2)) {
++		rep(c, "S2MPB02 BUCK2: read failed");
++		return -EIO;
++	}
++	n2 = c2;
++	if (on && c2 != 0x40) {
++		n2 = 0x40;
++		ret |= pb02_write(c, 0x0e, n2);
++	}
++	n1 = on ? (c1 | 0xc0) : (c1 & ~0xc0);
++	if (n1 != c1)
++		ret |= pb02_write(c, 0x0d, n1);
++	rep(c, "S2MPB02 BUCK2 COMP_CORE_0.8V      reg 0x0e: 0x%02x -> 0x%02x, reg 0x0d: 0x%02x -> 0x%02x (%s 800 mV)%s",
++	    c2, n2, c1, n1, on ? "on" : "off", ret ? " WRITE FAILED" : "");
++	return ret ? -EIO : 0;
++}
++
++/* LDO with the line also in the report */
++static int rldo(struct wcam *c, const char *name, int n, int uv, int on)
++{
++	u8 old = 0, now = 0;
++	int ret;
++
++	pb02_read(c, 0x1d + n, &old);
++	ret = ldo_set(c, name, n, uv, on);
++	pb02_read(c, 0x1d + n, &now);
++	rep(c, "S2MPB02 LDO%-2d %-22s reg 0x%02x: 0x%02x -> 0x%02x (%s %d mV)%s", n, name, 0x1d + n, old, now,
++	    on ? "on" : "off", uv / 1000, ret ? " WRITE FAILED" : "");
++	return ret;
++}
++
++enum { RS_COMP_AVDD, RS_COMP_IO, RS_COMP_CORE, RS_COMP_BUCK, RS_COMP_RET, RS_AVDD, RS_OIS_IO,
++       RS_OIS_VM, RS_OIS_VDD, RS_AF, RS_IO, RS_DVDD, RS_COMP_NORET, RS_N };
++/* Samsung's power-on order (module-2l2.c, the same in TurboCE's port) */
++static const struct { const char *name; int ldo, uv; } rear_sup[RS_N] = {
++	[RS_COMP_AVDD]  = { "COMP_AVDD_1.8V", 9, 1800000 },
++	[RS_COMP_IO]    = { "COMP_IOVDD_1.8V", 8, 1800000 },
++	[RS_COMP_CORE]  = { "COMP_CORE_1.0V", 2, 1000000 },
++	[RS_COMP_BUCK]  = { "COMP_CORE_0.8V", 0, 800000 },        /* BUCK2 */
++	[RS_COMP_RET]   = { "COMP_RET_1.05V", 4, 1050000 },
++	[RS_AVDD]       = { "CAM_AVDD_2.95V", 11, 2950000 },
++	[RS_OIS_IO]     = { "OIS_IO_ROM_1.8V", 17, 1800000 },
++	[RS_OIS_VM]     = { "OIS_VM_2.8V", 14, 2800000 },
++	[RS_OIS_VDD]    = { "OIS_VDD_2.8V", 15, 2800000 },
++	[RS_AF]         = { "CAM_AF_2.8V", 12, 2800000 },
++	[RS_IO]         = { "CAM_IO_1.8V", 7, 1800000 },
++	[RS_DVDD]       = { "CAM_DVDD_1.05V", 3, 1050000 },
++	[RS_COMP_NORET] = { "COMP_NORET_0.95V", 1, 950000 },
++};
++
++static int rsup(struct wcam *c, int i, int on)
++{
++	if (i == RS_COMP_BUCK)
++		return pb02_buck2(c, on);
++	return rldo(c, rear_sup[i].name, rear_sup[i].ldo, rear_sup[i].uv, on);
++}
++
++/* Samsung's power-off order: companion side first (with its delays), then
++ * the sensor side. Only PMIC, GPIO and clocks: safe without pd_cam. */
++static void rear_power_off(struct wcam *c)
++{
++	static const int comp_off[] = { RS_AF, RS_COMP_NORET, RS_COMP_RET, RS_COMP_BUCK, RS_COMP_CORE };
++	static const int comp_us[] = { 1000, 2500, 0, 1500, 2000 };
++	static const int sens_off[] = { RS_OIS_VDD, RS_OIS_VM, RS_OIS_IO, RS_IO, RS_AVDD, RS_DVDD };
++
++	if (!c->rear_powered)
++		return;
++	c->af_ok = 0;
++	gpiod_set_value_cansleep(c->comp_rst, 0);
++	udelay(10);
++	for (int i = 0; i < ARRAY_SIZE(comp_off); i++) {
++		rsup(c, comp_off[i], 0);
++		if (comp_us[i])
++			usleep_range(comp_us[i], comp_us[i] + 500);
++	}
++	gpiod_set_value_cansleep(c->rear_rst, 0);
++	udelay(1);
++	rsup(c, RS_COMP_IO, 0);
++	rsup(c, RS_COMP_AVDD, 0);
++	gpiod_set_value_cansleep(c->ois_rst, 0);
++	if (c->rear_off)
++		pinctrl_select_state(c->pins, c->rear_off);
++	if (c->rear_mclk_on) {
++		clk_disable_unprepare(c->mclk0);
++		clk_disable_unprepare(c->mclk2);
++	}
++	c->rear_mclk_on = 0;
++	for (int i = 0; i < ARRAY_SIZE(sens_off); i++)
++		rsup(c, sens_off[i], 0);
++	c->rear_powered = 0;
++	rep(c, "rear camera off");
++}
++
++static int rear_power_on(struct wcam *c)
++{
++	int ret;
++
++	if (c->rear_powered)
++		return 0;
++	if (!c->rear_rst || !c->comp_rst || !c->ois_rst || !c->mclk0 || !c->mclk2 || !c->rear_on) {
++		rep(c, "rear camera: missing in the device tree (resets, clocks or pins)");
++		return -ENODEV;
++	}
++	gpiod_set_value_cansleep(c->rear_rst, 0);
++	gpiod_set_value_cansleep(c->comp_rst, 0);
++	gpiod_set_value_cansleep(c->ois_rst, 0);
++	c->rear_powered = 1;                  /* from here a failure powers off again */
++	ret = clk_set_rate(c->mclk0, 26000000);
++	if (!ret)
++		ret = clk_set_rate(c->mclk2, 26000000);
++	if (!ret)
++		ret = clk_prepare_enable(c->mclk0);
++	if (!ret) {
++		ret = clk_prepare_enable(c->mclk2);
++		if (ret)
++			clk_disable_unprepare(c->mclk0);
++	}
++	if (ret) {
++		rep(c, "rear camera: CIS_CLK0/CIS_CLK2 26 MHz failed (%d)", ret);
++		goto fail;
++	}
++	c->rear_mclk_on = 1;
++	for (int i = 0; i < RS_N; i++) {
++		ret = rsup(c, i, 1);
++		if (ret)
++			goto fail;
++		if (i == RS_AF)
++			usleep_range(2000, 2500);
++	}
++	pinctrl_select_state(c->pins, c->rear_on);
++	usleep_range(10000, 10500);
++	gpiod_set_value_cansleep(c->rear_rst, 1);
++	gpiod_set_value_cansleep(c->ois_rst, 1);
++	gpiod_set_value_cansleep(c->comp_rst, 1);
++	usleep_range(1300, 1700);
++	rep(c, "rear camera on: CIS_CLK0 %lu Hz, CIS_CLK2 %lu Hz", clk_get_rate(c->mclk0), clk_get_rate(c->mclk2));
++	return 0;
++fail:
++	rear_power_off(c);
++	return ret ? ret : -EIO;
++}
++
++static int rear_wr(struct wcam *c, u8 addr, u16 reg, u16 val, int len)
++{
++	return sensor_write(c->rbus, addr, reg, val, len);
++}
++
++/* which sensor is fitted (S5K2L2: id 0x20C2 at 0x0000; IMX333: 0x0333 at
++ * 0x0016) and does the companion answer (0x73C3 at 0x0000) */
++static int rear_identify(struct wcam *c)
++{
++	u16 id = 0, comp = 0;
++	u8 rev = 0;
++
++	c->rear_chip = 0;
++	if (!sensor_read16(c->rbus, REAR_2L2, 0x0000, &id) && id == 0x20C2) {
++		sensor_read8(c->rbus, REAR_2L2, 0x0002, &rev);
++		c->rear_chip = 0x20C2;
++		c->rear_addr = REAR_2L2;
++		rep(c, "rear sensor: Samsung S5K2L2 at 0x%02x, id 0x%04x, revision 0x%02x", REAR_2L2, id, rev);
++	} else {
++		rep(c, "rear sensor: nothing at 0x%02x (S5K2L2), read 0x%04x", REAR_2L2, id);
++		id = 0;
++		if (!sensor_read16(c->rbus, REAR_IMX, 0x0016, &id) && id == 0x0333) {
++			c->rear_chip = 0x0333;
++			c->rear_addr = REAR_IMX;
++			rep(c, "rear sensor: Sony IMX333 at 0x%02x, id 0x%04x", REAR_IMX, id);
++		} else
++			rep(c, "rear sensor: nothing at 0x%02x (IMX333) either, read 0x%04x", REAR_IMX, id);
++	}
++	if (sensor_read16(c->rbus, C3_ADDR, 0x0000, &comp))
++		rep(c, "companion 73C3: no answer at 0x%02x", C3_ADDR);
++	else
++		rep(c, "companion: id 0x%04x at 0x%02x (73C3 = 0x73c3)", comp, C3_ADDR);
++	return c->rear_chip && comp == 0x73C3 ? 0 : -ENODEV;
++}
++
++/* ---- companion over SPI1 (fimc-is-companion_c3.c) ----------------------
++ * read: 0x03, address (2 bytes), 0xff, then 2 bytes back; write: 0x02,
++ * address, value; firmware: 32-byte packets 0x02 0x6f 0x12 + 29 bytes into
++ * the SRAM port, each with its own chip select. All big endian. */
++static int c3_rd(struct wcam *c, u16 a, u16 *v)
++{
++	u8 cmd[4] = { 0x03, a >> 8, a & 0xff, 0xff }, r[2] = { 0, 0 };
++	int ret = spi_write_then_read(c->c3, cmd, sizeof(cmd), r, sizeof(r));
++
++	*v = r[0] << 8 | r[1];
++	return ret;
++}
++
++static int c3_wr(struct wcam *c, u16 a, u16 v)
++{
++	u8 *b = c->c3buf;
++
++	b[0] = 0x02; b[1] = a >> 8; b[2] = a & 0xff; b[3] = v >> 8; b[4] = v & 0xff;
++	return spi_write(c->c3, b, 5);
++}
++
++static int c3_find(struct wcam *c)
++{
++	struct device_node *np;
++	struct device *d;
++
++	if (c->c3)
++		return 0;
++	np = of_parse_phandle(c->dev->of_node, "wawa,rear-spi", 0);
++	if (!np) {
++		rep(c, "companion: no SPI device in the device tree");
++		return -ENODEV;
++	}
++	d = bus_find_device_by_of_node(&spi_bus_type, np);
++	of_node_put(np);
++	if (!d) {
++		rep(c, "companion: SPI1 device not there (SPI driver not ready?)");
++		return -EPROBE_DEFER;
++	}
++	c->c3 = to_spi_device(d);
++	if (!c->c3buf)
++		c->c3buf = devm_kzalloc(c->dev, 64, GFP_KERNEL);
++	return c->c3buf ? 0 : -ENOMEM;
++}
++
++static int c3_start(struct wcam *c)
++{
++	const char *name = c->rear_chip == 0x0333 ? C3_FW_IMX : C3_FW_2L2;
++	const char *tag = c->rear_chip == 0x0333 ? "F12LY" : "F12LL";
++	const struct firmware *fw = NULL;
++	u32 len, want, crc;
++	u16 v = 0, lo = 0, hi = 0, before = 0, ver = 0, st = 0;
++	ktime_t t0;
++	int ret, i;
++
++	ret = c3_find(c);
++	if (ret)
++		return ret;
++	for (i = 0; i < 4; i++) {
++		ret = c3_rd(c, 0x0000, &v);
++		if (!ret && v == 0x73C3)
++			break;
++		usleep_range(1000, 1500);
++	}
++	rep(c, "companion over SPI1: id 0x%04x (%s, %d tries, SPI %u Hz)", v, v == 0x73C3 ? "ok" : "WRONG", i + 1,
++	    c->c3->max_speed_hz);
++	if (v != 0x73C3)
++		return -ENODEV;
++	ret = request_firmware_direct(&fw, name, c->dev);
++	if (ret) {
++		rep(c, "companion firmware /system/lib/firmware/%s: not found (%d)", name, ret);
++		return ret;
++	}
++	len = fw->size - 4;
++	want = get_unaligned_le32(fw->data + len);
++	crc = crc32_le(~0U, fw->data, len) ^ ~0U;
++	if (fw->size < 64 * 1024 || memcmp(fw->data + fw->size - 16, tag, 5) || crc != want) {
++		rep(c, "companion firmware %s: %zu bytes, CRC 0x%08x (file says 0x%08x), version text %s: REFUSED",
++		    name, fw->size, crc, want, memcmp(fw->data + fw->size - 16, tag, 5) ? "wrong" : "ok");
++		ret = -EBADMSG;
++		goto out;
++	}
++	/* download mode, SRAM write port at 0x00080000 */
++	ret = c3_wr(c, 0x0008, 1);
++	usleep_range(1000, 1500);
++	if (!ret)
++		ret = c3_wr(c, 0x6428, 0x0008);
++	if (!ret)
++		ret = c3_wr(c, 0x642a, 0x0000);
++	if (ret)
++		goto spi_fail;
++	t0 = ktime_get();
++	for (size_t off = 0; off < fw->size; ) {
++		size_t n = min_t(size_t, fw->size - off, 29);
++		u8 *pk = c->c3buf;
++
++		pk[0] = 0x02; pk[1] = 0x6f; pk[2] = 0x12;
++		memcpy(pk + 3, fw->data + off, n);
++		ret = spi_write(c->c3, pk, n + 3);
++		if (ret)
++			goto spi_fail;
++		off += n;
++	}
++	rep(c, "companion firmware %s: %zu bytes sent in %lld ms", name, fw->size, ktime_ms_delta(ktime_get(), t0));
++	/* the companion's own CRC engine over what arrived in its SRAM */
++	{
++		/* in this order (seed, start address, length, go); one statement each,
++		 * so the compiler cannot reorder the writes */
++		static const u16 crc_reg[] = { 0x6c0c, 0x6c0e, 0x6c04, 0x6c06, 0x6c08, 0x6c0a, 0x6c00 };
++		const u16 crc_val[] = { 0, 0, 0, 0, len & 0xffff, len >> 16, 1 };
++
++		for (i = 0; i < ARRAY_SIZE(crc_reg) && !ret; i++)
++			ret = c3_wr(c, crc_reg[i], crc_val[i]);
++	}
++	if (ret)
++		goto spi_fail;
++	for (i = 0; i < 1000; i++) {
++		ret = c3_rd(c, 0x6c14, &v);
++		if (ret || v == 1)
++			break;
++		usleep_range(1000, 1500);
++	}
++	ret |= c3_wr(c, 0x6c00, 0);
++	ret |= c3_rd(c, 0x6c0c, &lo);
++	ret |= c3_rd(c, 0x6c0e, &hi);
++	if (ret)
++		goto spi_fail;
++	crc = (u32)hi << 16 | lo;
++	rep(c, "companion SRAM CRC 0x%08x, expected 0x%08x: %s", crc, want, crc == want ? "ok" : "WRONG");
++	if (crc != want) {
++		ret = -EBADMSG;
++		goto out;
++	}
++	/* start the companion's ARM: remap, go, wait for the version register */
++	c3_rd(c, 0x0002, &before);
++	ret = c3_wr(c, 0x6048, 1);
++	if (!ret)
++		ret = c3_wr(c, 0x6014, 1);
++	if (ret)
++		goto spi_fail;
++	for (i = 0; i < 20; i++) {
++		usleep_range(1000, 1500);
++		if (!c3_rd(c, 0x0002, &ver) && (ver == 0x10a0 || ver == 0x10a1))
++			break;
++	}
++	sensor_read16(c->rbus, C3_ADDR, 0x6800, &st);
++	rep(c, "companion started: version 0x%04x -> 0x%04x after %d ms, stream state %u", before, ver, i + 1, st);
++	if (i == 20) {
++		ret = -EIO;
++		goto out;
++	}
++	/* Samsung's branch without the M2M calibration (= stock master and
++	 * mode setfiles: 0x0044 = 0, 0x0008 = 1, 0x6802 = 1) */
++	ret = c3_wr(c, 0x0044, 0);
++	if (!ret)
++		ret = c3_wr(c, 0x0008, 1);
++	if (!ret)
++		ret = c3_wr(c, 0x6802, 1);
++	if (ret)
++		goto spi_fail;
++	goto out;
++spi_fail:
++	rep(c, "companion: SPI transfer failed (%d)", ret);
++	ret = -EIO;
++out:
++	release_firmware(fw);
++	return ret;
++}
++
++/* setfile: consecutive writes to the 0x6F12 data port go out as bursts of
++ * up to 16 values (small bursts: the camera I2C timed out on big ones) */
++static int rear_setfile(struct wcam *c, const struct rear_reg *t, int n)
++{
++	int i = 0;
++
++	while (i < n && c->wr_lost < 12) {
++		if (!t[i].len) {
++			usleep_range(t[i].val, t[i].val + 100);
++			i++;
++			continue;
++		}
++		/* Data port 0x6F12: one value per write (the port moves on by itself).
++		 * Blocks of 16 values timed out on this I2C controller (build 1824). */
++		sensor_write_try(c, c->rbus, c->rear_addr, t[i].reg, t[i].val, t[i].len);
++		i++;
++	}
++	return c->wr_lost >= 12 ? -EIO : 0;
++}
++
++/* rear exposure: coarse lines + analog gain (32 = 1x), under group hold */
++static int rear_exposure(struct wcam *c, int coarse, int gain)
++{
++	int ret;
++
++	coarse = clamp(coarse, 4, c->rear_cmax);
++	gain = clamp(gain, 32, c->gain_max ? c->gain_max : 512);
++	ret = rear_wr(c, c->rear_addr, 0x0104, 0x01, 1);
++	ret |= rear_wr(c, c->rear_addr, 0x0202, coarse, 2);
++	if (c->rear_chip == 0x0333)           /* Sony code: 512 - 512 / gain (sensor_imx333_cis_calc_again_code) */
++		ret |= rear_wr(c, c->rear_addr, 0x0204, clamp(512 - 16384 / gain, 0, 480), 2);
++	else
++		ret |= rear_wr(c, c->rear_addr, 0x0204, gain, 2);
++	ret |= rear_wr(c, c->rear_addr, 0x0104, 0x00, 1);
++	return ret ? -EIO : 0;
++}
++
++/* mode 0: live view from power on (global + 2016x1512), 1: full size
++ * 8064x3024 (companion makes 4032x3024 of it), 2: back to live view (the
++ * global part is still in the sensor: Samsung sends it once per power on) */
++static int rear_sensor_start(struct wcam *c, int coarse, int gain, int mode)
++{
++	int is2l2 = c->rear_chip == 0x20C2, ret = 0, full = mode == 1;
++	const struct rear_reg *t;
++	int n;
++	u16 v = 0;
++
++	msleep(3);
++	c->wr_retry = c->wr_lost = 0;
++	c->step = "sensor settings (I2C)";
++	if (mode == 0)
++		ret = is2l2 ? rear_setfile(c, s5k2l2_global, ARRAY_SIZE(s5k2l2_global))
++			    : rear_setfile(c, imx333_global, ARRAY_SIZE(imx333_global));
++	if (is2l2) {
++		t = full ? s5k2l2_8064x3024 : s5k2l2_2016x1512;
++		n = full ? ARRAY_SIZE(s5k2l2_8064x3024) : ARRAY_SIZE(s5k2l2_2016x1512);
++	} else {
++		t = full ? imx333_8064x3024 : imx333_2016x1512;
++		n = full ? ARRAY_SIZE(imx333_8064x3024) : ARRAY_SIZE(imx333_2016x1512);
++	}
++	if (!ret)
++		ret = rear_setfile(c, t, n);
++	rep(c, "rear sensor: Samsung setfile %s%s 30 fps (%d entries) %s", mode == 0 ? "global + " : "",
++	    full ? "8064x3024" : "2016x1512", n, ret ? "FAILED (too many writes without answer)" : "sent");
++	rep(c, "rear sensor: I2C: %d writes needed another try, %d never answered (Samsung goes on after a failed write, so do we)", c->wr_retry, c->wr_lost);
++	if (ret)
++		return ret;
++	if (is2l2) {
++		u16 gmin = 0, gmax = 0;
++
++		rear_wr(c, c->rear_addr, 0xfcfc, 0x4000, 2);
++		sensor_read16(c->rbus, c->rear_addr, 0x0084, &gmin);
++		sensor_read16(c->rbus, c->rear_addr, 0x0086, &gmax);
++		c->gain_max = gmax >= 32 && gmax <= 4096 ? gmax : 0;
++		/* frame 1579 (full: 3149) lines, Samsung margin 0x10; line 20224
++		 * (full: 10160) pck at 959.8 MHz (sensor_2l2_pllinfo_B_*) */
++		c->rear_cmax = full ? 3149 - 16 : 1579 - 16;
++		c->rear_line_ns = full ? 10585 : 21070;
++		rep(c, "rear sensor analog gain range: %u..%u (32 = 1x)%s", gmin, gmax, c->gain_max ? "" : " (not plausible, 16x used)");
++	} else {
++		c->gain_max = 512;                    /* code 480 = 16x */
++		c->rear_cmax = full ? 3200 - 10 : 1608 - 10;
++		c->rear_line_ns = full ? 10408 : 20700;   /* 8704 / 17312 pck at 836.3 MHz */
++	}
++	c->step = "sensor exposure write";
++	ret = rear_exposure(c, coarse, gain);
++	if (ret)
++		rep(c, "rear sensor: exposure write FAILED (%d)", ret);
++	c->step = "companion mode and stream on (I2C)";
++	/* companion: mode 7 (2016x1512 30 fps) or 0 (8064x3024 -> 4032x3024),
++	 * raw Bayer out (api_debug_out 0x99), stream on; 8 ms before the sensor
++	 * starts. On a switch also Samsung's C73C3_ModeChange: phase-detect
++	 * statistics on in the full mode only (api_pafstat_bBypass, regmap v2
++	 * 0x20000BE4: the S8 build defines CAMERA_C3_ADDR_MAP_V2), then
++	 * HOST_INTRP_ChangeConfig (0x6802) = 1. */
++	ret |= sensor_write(c->rbus, C3_ADDR, 0x0042, full ? 0x0000 : 0x0007, 2);
++	ret |= sensor_write(c->rbus, C3_ADDR, 0x003a, 0x0099, 2);
++	if (mode) {
++		u16 pb = 0xffff, idx = 0xffff;
++
++		ret |= sensor_write(c->rbus, C3_ADDR, 0x0be4, full ? 0x0000 : 0x0001, 2);
++		ret |= sensor_write(c->rbus, C3_ADDR, 0x6802, 0x0001, 2);
++		sensor_read16(c->rbus, C3_ADDR, 0x0be4, &pb);
++		sensor_read16(c->rbus, C3_ADDR, 0x0042, &idx);
++		rep(c, "companion: mode change, config %u, phase-detect statistics bypass %u", idx, pb);
++	}
++	sensor_read16(c->rbus, C3_ADDR, 0x003a, &v);
++	rep(c, "companion: mode %d, raw Bayer output (reads 0x%04x, want 0x0099)", full ? 0 : 7, v);
++	if (v != 0x0099)
++		ret = -EIO;
++	ret |= sensor_write(c->rbus, C3_ADDR, 0x6800, 0x0001, 2);
++	v = 0;
++	sensor_read16(c->rbus, C3_ADDR, 0x6800, &v);
++	rep(c, "companion: stream on (reads %u)", v);
++	if (ret || v != 1)
++		return -EIO;
++	usleep_range(8000, 8500);
++	c->step = "sensor stream on";
++	if (is2l2)
++		ret = rear_wr(c, c->rear_addr, 0x0100, 0x0103, 2);
++	else
++		ret = rear_wr(c, c->rear_addr, 0x0100, 0x01, 1);
++	rep(c, "rear sensor: exposure %d lines, gain %d/32, stream on %s", coarse, gain, ret ? "FAILED" : "ok");
++	return ret ? -EIO : 0;
++}
++
++static void rear_sensor_stop(struct wcam *c)
++{
++	u8 fc = 0;
++	int i;
++
++	rear_wr(c, c->rear_addr, 0x0100, 0x00, 1);
++	for (i = 0; i < 50; i++) {
++		if (sensor_read8(c->rbus, c->rear_addr, 0x0005, &fc) || fc == 0xff)
++			break;
++		msleep(20);
++	}
++	sensor_write(c->rbus, C3_ADDR, 0x6800, 0x0000, 2);
++	rep(c, "rear sensor: stream off (frame counter 0x%02x after %d ms), companion stream off", fc, i * 20);
++}
++
++static void phy_csis0(struct wcam *c, int on)
++{
++	u32 iso = 0, rst = readl(c->sysreg + SYSREG_PHY_RST), now = 0;
++
++	regmap_read(c->pmu, PMU_MIPI_CSIS0, &iso);
++	if (on) {
++		regmap_update_bits(c->pmu, PMU_MIPI_CSIS0, 1, 1);
++		writel(rst & ~BIT(0), c->sysreg + SYSREG_PHY_RST);
++		udelay(10);
++		writel(rst | BIT(0), c->sysreg + SYSREG_PHY_RST);
++	} else {
++		writel(rst & ~BIT(0), c->sysreg + SYSREG_PHY_RST);
++		regmap_update_bits(c->pmu, PMU_MIPI_CSIS0, 1, 0);
++	}
++	regmap_read(c->pmu, PMU_MIPI_CSIS0, &now);
++	rep(c, "D-PHY CSIS0 %s: PMU 0x70c 0x%x -> 0x%x, SYSREG 0x12C21050 0x%x -> 0x%x",
++	    on ? "on" : "off", iso, now, rst, readl(c->sysreg + SYSREG_PHY_RST));
++}
++
++/* CSIS0 (CSIS v5.0 with the m4s4 D-PHY): Samsung's 4-lane settings, VC+DT
++ * interleave (2L2 vci: ch0 RAW10 vc0, ch1 RAW10 vc1, ch2 embedded USER vc0
++ * 8 lines), settle 11, byte clock + deskew; DMA0 packed RAW10 into two
++ * buffers. Values as in TurboCE's working rear receiver. */
++static int csis0_setup(struct wcam *c, int w, int h, int settle, int full)
++{
++	static const struct { u16 off; u32 val; } phy[] = {
++		{ 0x0708, 0x000001f4 }, { 0x070c, 0x00000800 }, { 0x0710, 0x10001249 }, { 0x0714, 0x00500002 },
++		{ 0x0718, 0x9e002e01 }, { 0x071c, 0x00000046 }, { 0x0720, 0xc000002c },
++		{ 0x0748, 0x00003fea }, { 0x074c, 0x000c0000 }, { 0x0750, 0x00000140 },
++	};
++	static const u8 fmt[4] = { HW_FORMAT_RAW10, HW_FORMAT_RAW10, 0x30, 0 }, vc[4] = { 0, 1, 0, 3 };
++	void __iomem *b = c->csis0;
++	u32 v;
++	int i, ret;
++
++	rep(c, "CSIS0 0x12CA0000: VERSION 0x%08x (TurboCE saw 0x05000000), CMN_CTRL 0x%08x, QCH 0x%08x",
++	    readl(b + CSIS_VERSION), readl(b + CSIS_CMN_CTRL), readl(c->cmu + 0x3018));
++	cam_mask(b, CSIS_CMN_CTRL, CMN_SW_RESET, CMN_SW_RESET);
++	ret = readl_poll_timeout_atomic(b + CSIS_CMN_CTRL, v, !(v & CMN_SW_RESET), 10, 1000);
++	for (i = 0; i < 4; i++)
++		cam_mask(b, DMA_CTRL(i), 0x3, 0x1);
++	for (i = 0; i < ARRAY_SIZE(phy); i++)
++		writel(phy[i].val, b + phy[i].off);
++	v = readl(b + PHY_CMN_CTRL) & ~(0xff000000 | 0x00ff0000 | 0x1e | BIT(0));
++	v |= (settle << 24) | (1 << 16) | (0xf << 1) | BIT(7);   /* settle, clock settle, 4 lanes, byte clock */
++	writel(v, b + PHY_CMN_CTRL);
++	v = readl(b + CSIS_CMN_CTRL) & ~((0x3 << 8) | (0x3 << 10) | BIT(21));
++	v |= (3 << 8) | (3 << 10) | BIT(12);                      /* 4 lanes, VC+DT, deskew */
++	writel(v, b + CSIS_CMN_CTRL);
++	for (i = 0; i < 4; i++) {
++		v = readl(b + ISP_CONFIG(i));
++		v &= ~(0x3 | (0x3f << 2) | BIT(11) | (0x3 << 12));
++		v |= vc[i] | (fmt[i] << 2) | (1 << 12);
++		writel(v, b + ISP_CONFIG(i));
++		writel((i == 2 ? 8 : h) << 16 | w, b + ISP_RESOL(i));
++	}
++	cam_mask(b, OTF_FORMAT, 0x3, 0);
++	writel(IRQ_MASK0, b + CSIS_INT_MSK0);
++	writel(h * 14 / 20, b + 0x110);
++	cam_mask(b, CSIS_INT_MSK1, 0x1, 0x1);
++	writel(DMA_IRQ_MASK, b + DMA_INT_MASK);
++	v = readl(b + DMA_FMT(0)) & ~(BIT(5) | BIT(4) | BIT(3) | BIT(2) | 0x3);
++	writel(v | BIT(3), b + DMA_FMT(0));                       /* PACK12: 2 pixels in 3 bytes */
++	cam_mask(b, DMA_RESOL(0), 0x3fff, w);
++	cam_mask(b, DMA_DATA_CTRL, 1, 1);
++	/* live: two buffers in turn; full size: slots 2..6 into the kept photo
++	 * buffers 1..5, the others into buffer 0 (frames that are not kept) */
++	for (i = 0; i < 8; i++)
++		writel(full ? (u32)c->shot_dma[i >= 2 && i <= 6 ? i - 1 : 0]
++			    : (u32)c->buf_dma + ((i & 1) ? REAR_LIVE_B : 0), b + DMA_ADDR(0, i));
++	v = readl(b + DMA_CTRL(0)) & ~(BIT(0) | (0x7 << 2));
++	writel(v | BIT(1), b + DMA_CTRL(0));
++	/* CSISx4 DMA common, as for the front */
++	writel((readl(c->dmac + 0x0) & ~0xf) | (0x1 << 2) | 0x2, c->dmac + 0x0);
++	writel(readl(c->dmac + 0x8) | BIT(1), c->dmac + 0x8);
++	writel((readl(c->dmac + 0xc) & ~(0x3ff << 16 | 0x3ff)) | (0x140 << 16) | 0x140, c->dmac + 0xc);
++	writel(readl(c->dmac + 0x10) & ~0x1f, c->dmac + 0x10);
++	cam_mask(b, CSIS_CMN_CTRL, 0xf << 16, 0xf << 16);
++	cam_mask(b, PHY_CMN_CTRL, BIT(0), BIT(0));
++	cam_mask(b, CSIS_CMN_CTRL, CMN_CSI_EN, CMN_CSI_EN);
++	rep(c, "CSIS0 %dx%d settle %d (%s)", w, h, settle, full ? "full size into the photo buffers" : "live view");
++	rep(c, "CSIS0 set: CMN_CTRL 0x%08x PHY_CMN 0x%08x ISP0 0x%08x DMA0 FMT 0x%08x CTRL 0x%08x (reset %s)",
++	    readl(b + CSIS_CMN_CTRL), readl(b + PHY_CMN_CTRL), readl(b + ISP_CONFIG(0)), readl(b + DMA_FMT(0)),
++	    readl(b + DMA_CTRL(0)), ret ? "TIMED OUT" : "ok");
++	return ret;
++}
++
++static void csis0_stop(struct wcam *c)
++{
++	void __iomem *b = c->csis0;
++
++	rep(c, "CSIS0 at stop: frames %u, INT_SRC0 0x%08x SRC1 0x%08x DMA_INT_SRC 0x%08x DMA_ERR 0x%08x PHY_STATUS 0x%08x",
++	    readl(b + FRM_CNT(0)), readl(b + CSIS_INT_SRC0), readl(b + CSIS_INT_SRC1), readl(b + DMA_INT_SRC),
++	    readl(b + DMA_ERR_CODE), readl(b + PHY_STATUS));
++	writel(0, b + CSIS_INT_MSK0);
++	writel(0, b + DMA_INT_MASK);
++	for (int i = 0; i < 4; i++)
++		cam_mask(b, DMA_CTRL(i), 0x3, 0x1);
++	cam_mask(b, PHY_CMN_CTRL, 0x1f, 0);
++	cam_mask(b, CSIS_CMN_CTRL, CMN_CSI_EN, 0);
++}
++
++static void rear_int_restore(struct wcam *c);
++static void rear_stream_off(struct wcam *c, const char *why)
++{
++	if (c->streaming != 2)
++		return;
++	c->streaming = 0;
++	c->af_ok = 0;
++	rear_int_restore(c);
++	rear_sensor_stop(c);
++	msleep(40);
++	csis0_stop(c);
++	phy_csis0(c, 0);
++	bns_stop(c);
++	route_cam(c, -1);
++	isphq_power(c, 0);
++	if (cpu_latency_qos_request_active(&c->cpu_qos))
++		cpu_latency_qos_remove_request(&c->cpu_qos);
++	pd_cam_off(c);
++	cam_bus_restore(c);
++	clk_disable_unprepare(c->cam_bus);
++	rear_power_off(c);
++	c->two_buf = 0;
++	if (c->buf)
++		memset(c->buf, 0, c->buf_len);            /* no picture stays behind */
++	rep(c, "rear live view off (%s)", why);
++}
++
++static void rear_af_init(struct wcam *c)
++{
++	c->af_ok = 0;
++	if (IS_ERR_OR_NULL(c->rabus))
++		c->rabus = adapter_from(c->dev, "wawa,rear-af-i2c");
++	if (IS_ERR_OR_NULL(c->rabus)) {
++		rep(c, "rear lens motor: no bus in the device tree");
++		return;
++	}
++	c->af_ok = af_start(c, c->rabus, "AK7371 (Samsung id 0x09)");
++}
++
++static int rear_stream_on(struct wcam *c, int coarse, int gain)
++{
++	int ret;
++
++	if (c->streaming == 2)
++		return 0;
++	c->rep_n = 0;
++	if (c->rep)
++		c->rep[0] = 0;
++	rep(c, "rear live view on: exposure %d lines, gain %d/32", coarse, gain);
++	c->paf_sweeps = 0;
++	c->rear_full = 0;
++	if (!c->rbus) {
++		c->rbus = adapter_from(c->dev, "wawa,rear-i2c");
++		if (IS_ERR(c->rbus)) {
++			c->rbus = NULL;
++			rep(c, "rear live view: start FAILED (-19) at step: no I2C bus for the rear camera");
++			return -ENODEV;
++		}
++	}
++	if (c->buf && c->buf_len < (10u << 20)) {
++		dma_free_coherent(c->dev, c->buf_len, c->buf, c->buf_dma);
++		c->buf = NULL;
++	}
++	if (!c->buf) {
++		c->buf_len = 10u << 20;
++		c->buf = dma_alloc_coherent(c->dev, c->buf_len, &c->buf_dma, GFP_KERNEL);
++		if (!c->buf) {
++			rep(c, "rear live view: start FAILED (-12) at step: frame memory");
++			return -ENOMEM;
++		}
++	}
++	memset(c->buf, 0, c->buf_len);
++	c->step = "power";
++	ret = rear_power_on(c);
++	if (!ret) {
++		c->step = "sensor and companion id";
++		ret = rear_identify(c);
++	}
++	if (!ret) {
++		c->step = "companion firmware";
++		ret = c3_start(c);
++	}
++	if (ret)
++		goto out_sensor;
++	c->step = "receiver clock";
++	ret = clk_prepare_enable(c->cam_bus);
++	if (ret)
++		goto out_sensor;
++	cam_bus_report(c, "as found");
++	cam_bus_set(c, 2);
++	c->step = "camera block power";
++	ret = pd_cam_on(c);
++	if (ret)
++		goto out_clk;
++	cmu_cam_setup(c);
++	c->step = "ISP block power";
++	ret = isphq_power(c, 1);
++	if (ret)
++		goto out_pd;
++	samsung_bus_setup(c);
++	route_cam(c, 0);
++	bns_start(c, REAR_W, REAR_H);
++	phy_csis0(c, 1);
++	c->two_buf = 1;
++	c->step = "receiver reset";
++	ret = csis0_setup(c, REAR_W, REAR_H, 11, 0);
++	if (!ret)
++		ret = rear_sensor_start(c, coarse, gain, 0);
++	if (ret) {
++		rear_sensor_stop(c);
++		csis0_stop(c);
++		phy_csis0(c, 0);
++		bns_stop(c);
++		route_cam(c, -1);
++		isphq_power(c, 0);
++		goto out_pd;
++	}
++	rear_af_init(c);
++	rep(c, "rear live view: started");
++	c->streaming = 2;
++	c->live_off = 0;
++	c->live_j = jiffies;
++	schedule_delayed_work(&c->stream_wd, 2 * HZ);
++	return 0;
++out_pd:
++	if (cpu_latency_qos_request_active(&c->cpu_qos))
++		cpu_latency_qos_remove_request(&c->cpu_qos);
++	pd_cam_off(c);
++out_clk:
++	cam_bus_restore(c);
++	clk_disable_unprepare(c->cam_bus);
++out_sensor:
++	c->two_buf = 0;
++	rear_power_off(c);
++	rep(c, "rear live view: start FAILED (%d) at step: %s", ret, c->step);
++	return ret;
++}
++
++/* ---- rear full-size photo (build 2026-12-05 batch 3) -------------------
++ * The companion's full mode (config 0: sensor 8064x3024 -> 4032x3024 RAW10,
++ * Samsung's module-2l2.c / module-imx333.c line: 4 lanes, 2145 Mbps, settle
++ * 14) carries 4x the pixels of live view, and Samsung's receiver runs in dual
++ * pixel mode, so CAM_BUS needs Samsung's top value, 533 MHz, which Samsung
++ * only runs at the top VDD_INT level. Approved by the developer (2026-12-05): for the
++ * rear photo only, an ACPM DVFS request for the INT domain (Samsung id 1,
++ * cal-if exynos_acpm_set_rate) to its top level 667000 kHz, where the power
++ * firmware picks the voltage from Samsung's table; afterwards CAM_BUS and INT
++ * go back. Every request and the rates read back are in the report. */
++#define ACPM_DVFS_CHAN  0
++#define ACPM_INT_ID     1
++#define INT_TOP_HZ      667000000UL
++
++static struct acpm_handle *cam_acpm(struct wcam *c)
++{
++	struct device_node *np;
++
++	if (!IS_ERR_OR_NULL(c->acpm))
++		return c->acpm;
++	np = of_find_compatible_node(NULL, NULL, "wawaos,exynos8895-acpm-ipc");
++	c->acpm = np ? devm_acpm_get_by_node(c->dev, np) : ERR_PTR(-ENODEV);
++	of_node_put(np);
++	return IS_ERR(c->acpm) ? NULL : c->acpm;
++}
++
++static int rear_int_raise(struct wcam *c)
++{
++	struct acpm_handle *h = cam_acpm(c);
++	unsigned long old, now;
++	int ret;
++
++	if (!h) {
++		rep(c, "photo: power firmware (ACPM) not reachable, no full-size photo");
++		return -ENODEV;
++	}
++	old = h->ops->dvfs.get_rate(h, ACPM_DVFS_CHAN, ACPM_INT_ID);
++	rep(c, "photo: power firmware: INT domain reads %lu kHz before the photo", old / 1000);
++	if (!old || old > INT_TOP_HZ) {
++		rep(c, "photo: INT rate not plausible, nothing requested, no full-size photo");
++		return -EIO;
++	}
++	ret = h->ops->dvfs.set_rate(h, ACPM_DVFS_CHAN, ACPM_INT_ID, INT_TOP_HZ);
++	now = h->ops->dvfs.get_rate(h, ACPM_DVFS_CHAN, ACPM_INT_ID);
++	rep(c, "photo: power firmware: INT request %lu kHz (Samsung's top level, voltage from its table): answer %d, now reads %lu kHz",
++	    INT_TOP_HZ / 1000, ret, now / 1000);
++	if (ret || now < INT_TOP_HZ / 100 * 95) {
++		if (!ret) {
++			ret = h->ops->dvfs.set_rate(h, ACPM_DVFS_CHAN, ACPM_INT_ID, old);
++			rep(c, "photo: INT did not reach the top level, request back to %lu kHz: answer %d, now reads %lu kHz",
++			    old / 1000, ret, h->ops->dvfs.get_rate(h, ACPM_DVFS_CHAN, ACPM_INT_ID) / 1000);
++		}
++		return -EIO;
++	}
++	c->int_old = old;
++	cam_bus_force(c, 3, "set to Samsung's top value 533 MHz for the full-size photo");
++	return 0;
++}
++
++static void rear_int_restore(struct wcam *c)
++{
++	struct acpm_handle *h = cam_acpm(c);
++	int ret;
++
++	if (!c->int_old || !h)
++		return;
++	/* clock down first, then the voltage level */
++	cam_bus_force(c, 2, "back to 266.5 MHz after the photo");
++	ret = h->ops->dvfs.set_rate(h, ACPM_DVFS_CHAN, ACPM_INT_ID, c->int_old);
++	rep(c, "photo: power firmware: INT request back to %lu kHz: answer %d, now reads %lu kHz",
++	    c->int_old / 1000, ret, h->ops->dvfs.get_rate(h, ACPM_DVFS_CHAN, ACPM_INT_ID) / 1000);
++	c->int_old = 0;
++	/* the firmware's INT table also sets CAM_BUS; live view keeps 266.5 MHz */
++	cam_bus_force(c, 2, "after INT went back");
++}
++
++/* Phase-detect (PDAF) statistics of the companion, read as Samsung's
++ * C73C3_ReadAfStatFromSpi does: pointer 0x2001FA00 (SPI writes 0x642C =
++ * 0x2001, 0x642E = 0xFA00), then burst reads of the 0x6F12 port: a 4-byte
++ * size (big endian, 0xDEADDEAD = the companion lost the data, valid 8..2344),
++ * then size + 4 bytes: data, frame count (4), windows X/Y (2 + 2), CRC32 over
++ * size bytes + data + those 8. The format of the data itself is Samsung's
++ * closed AF library's; this build only stores it with the lens position so
++ * the next one can be made from real numbers. Records go to "paf" (binary). */
++static int c3_burst(struct wcam *c, u8 *buf, int n)
++{
++	u8 cmd[4] = { 0x03, 0x6f, 0x12, 0xff };
++
++	return spi_write_then_read(c->c3, cmd, sizeof(cmd), buf, n);
++}
++
++static void rear_paf_read(struct wcam *c, int pos, int ms)
++{
++	u8 *r, *d, sz[4] = { 0 };
++	u32 size, n, frame = 0, crc = 0, calc = 0;
++	int ret, wx = 0, wy = 0;
++
++	if (!c->paf || c->paf_n >= PAF_N || !c->c3)
++		return;
++	r = c->paf + (size_t)c->paf_n * (20 + PAF_MAX + 4);
++	d = r + 20;
++	memset(r, 0, 20 + PAF_MAX + 4);
++	ret = c3_wr(c, 0x642c, 0x2001);
++	ret |= c3_wr(c, 0x642e, 0xfa00);
++	ret |= c3_burst(c, sz, 4);
++	size = get_unaligned_be32(sz);
++	n = 0;
++	if (!ret && size >= 8 && size <= PAF_MAX) {
++		ret = c3_burst(c, d, size + 4);
++		if (!ret) {
++			n = size + 4;
++			frame = get_unaligned_be32(d + size - 8);
++			wx = get_unaligned_be16(d + size - 4);
++			wy = get_unaligned_be16(d + size - 2);
++			crc = get_unaligned_be32(d + size);
++			calc = ~crc32_le(crc32_le(~0u, sz, 4), d, size);
++		}
++	}
++	memcpy(r, "PAF1", 4);
++	put_unaligned_le32(pos, r + 4);
++	put_unaligned_le32(ms, r + 8);
++	put_unaligned_le32(size, r + 12);
++	put_unaligned_le32(n, r + 16);
++	c->paf_n++;
++	rep(c, "photo: phase-detect stats: lens %d, %d ms, SPI %d, size 0x%08x%s, frame %u, windows %dx%d, CRC read 0x%08x calc 0x%08x %s",
++	    pos, ms, ret, size, size == 0xDEADDEAD ? " (companion lost them)" : n ? "" : " (not valid)",
++	    frame, wx, wy, crc, calc, !n ? "-" : crc == calc ? "OK" : "DIFFERENT");
++	if (n)
++		rep(c, "photo: phase-detect first bytes: %*ph", 32, d);
++}
++
++static int rear_restart(struct wcam *c, int full, int coarse, int gain)
++{
++	int w = full ? 4032 : REAR_W, h = full ? 3024 : REAR_H, ret;
++
++	rear_sensor_stop(c);
++	csis0_stop(c);
++	phy_csis0(c, 0);
++	bns_stop(c);
++	c->rear_full = full;
++	bns_start(c, w, h);
++	phy_csis0(c, 1);
++	ret = csis0_setup(c, w, h, full ? 14 : 11, full);
++	if (!ret)
++		ret = rear_sensor_start(c, coarse, gain, full ? 1 : 2);
++	return ret;
++}
++
++static int rear_shot(struct wcam *c, int coarse, int gain)
++{
++	const int w = 4032, h = 3024;
++	size_t len = PAGE_ALIGN((size_t)w * 3 / 2 * h);
++	int is2l2 = c->rear_chip == 0x20C2, ret, i, seen[8] = { 0 }, first = -1, n = 0, pos = c->af_pos;
++	u32 last = 99;
++	ktime_t t0 = ktime_get();
++
++	if (c->streaming != 2)
++		return -ENODEV;
++	c->rep_n = 0;
++	if (c->rep)
++		c->rep[0] = 0;
++	rep(c, "photo: start (rear, full size %dx%d)", w, h);
++	if (c->shot_n) {
++		rep(c, "photo: the last photo's frames are still stored, not taking another");
++		return -EBUSY;
++	}
++	shot_free(c);
++	c->shot_len = len;
++	for (i = 0; i <= SHOT_KEEP; i++) {
++		c->shot[i] = dma_alloc_coherent(c->dev, len, &c->shot_dma[i], GFP_KERNEL);
++		if (!c->shot[i]) {
++			rep(c, "photo: no memory for frame buffer %d of %d (%zu bytes each)", i + 1, SHOT_KEEP + 1, len);
++			shot_free(c);
++			return -ENOMEM;
++		}
++		memset(c->shot[i], 0, len);
++	}
++	if (!c->paf)
++		c->paf = devm_kzalloc(c->dev, PAF_N * (20 + PAF_MAX + 4), GFP_KERNEL);
++	c->paf_n = 0;
++	/* same exposure time: the full mode's lines are shorter (2L2 10160
++	 * against 20224 pck, IMX333 8704 against 17312, same pixel clock) */
++	coarse = is2l2 ? coarse * 20224 / 10160 : coarse * 17312 / 8704;
++	coarse = clamp(coarse, 4, is2l2 ? 3149 - 16 : 3200 - 10);
++	ret = rear_int_raise(c);
++	if (ret) {
++		shot_free(c);
++		return ret;
++	}
++	c->shot_on = 1;
++	ret = rear_restart(c, 1, coarse, gain);
++	if (!ret) {
++		for (i = 0; i < 2000; i++) {
++			u32 ptr = (readl(c->csis0 + DMA_ACT_CTRL(0)) >> 2) & 7;
++
++			if (ptr != last) {
++				if (first < 0 && last != 99)
++					first = last;
++				if (last != 99)
++					seen[last] = 1;
++				last = ptr;
++				n++;
++				/* one statistics block per frame while the photo is taken */
++				if (n >= 3 && c->paf_n < 4)
++					rear_paf_read(c, pos, (int)ktime_ms_delta(ktime_get(), t0));
++			}
++			if (seen[6] && ptr == 7)
++				break;
++			usleep_range(1000, 1200);
++		}
++		rep(c, "photo: full size %dx%d, exposure %d lines, gain %d/32, lens %d", w, h, coarse, gain, pos);
++		rep(c, "photo: frame pointer started at slot %d, %d steps, ended at slot %u after %lld ms",
++		    first, n, last, ktime_ms_delta(ktime_get(), t0));
++		rep(c, "photo: receiver frames %u, INT_SRC0 0x%08x, DMA_INT_SRC 0x%08x, DMA_ERR 0x%08x",
++		    readl(c->csis0 + FRM_CNT(0)), readl(c->csis0 + CSIS_INT_SRC0), readl(c->csis0 + DMA_INT_SRC),
++		    readl(c->csis0 + DMA_ERR_CODE));
++		if (!(seen[2] && seen[3] && seen[4] && seen[5] && seen[6]))
++			ret = -ETIMEDOUT;
++		/* the kept frames are done: everything from now on goes to buffer 0,
++		 * then the statistics at other lens positions (the photo is not
++		 * touched), so the next build can learn what they say */
++		if (!ret && c->af_ok && c->paf_n && c->paf_n < PAF_N && c->paf_sweeps < 3) {
++			static const int d[4] = { -96, -48, 48, 96 };
++
++			for (i = 0; i < 8; i++)
++				writel((u32)c->shot_dma[0], c->csis0 + DMA_ADDR(0, i));
++			for (i = 0; i < 4 && c->paf_n < PAF_N; i++) {
++				af_position(c, clamp(pos + d[i], 0, 511));
++				msleep(90);
++				rear_paf_read(c, c->af_pos, (int)ktime_ms_delta(ktime_get(), t0));
++			}
++			af_position(c, pos);
++			c->paf_sweeps++;
++		}
++	} else
++		rep(c, "photo: the sensor did not take the full-size settings");
++	c->shot_on = 0;
++	i = rear_restart(c, 0, c->live_coarse, c->live_gain);
++	rear_int_restore(c);
++	c->live_j = jiffies;
++	if (i) {
++		rep(c, "photo: live view did NOT come back (%d)", i);
++		rear_stream_off(c, "live view lost after a photo");
++		shot_free(c);
++		return -EIO;
++	}
++	if (ret) {
++		rep(c, "photo: full-size burst FAILED (%d), live view is back", ret);
++		shot_free(c);
++		return ret;
++	}
++	c->shot_n = SHOT_KEEP;
++	c->shot_w = w;
++	c->shot_h = h;
++	rep(c, "photo: %d full-size frames stored, live view is back after %lld ms", SHOT_KEEP, ktime_ms_delta(ktime_get(), t0));
++	return 0;
++}
++
++/* the phase-detect records of the last rear photo (see rear_paf_read) */
++static ssize_t paf_read(struct file *f, struct kobject *kobj, const struct bin_attribute *a,
++			char *buf, loff_t off, size_t count)
++{
++	struct wcam *c = dev_get_drvdata(kobj_to_dev(kobj));
++	ssize_t ret = 0;
++
++	mutex_lock(&c->lock);
++	if (c->paf && c->paf_n)
++		ret = memory_read_from_buffer(buf, count, &off, c->paf, (size_t)c->paf_n * (20 + PAF_MAX + 4));
++	mutex_unlock(&c->lock);
++	return ret;
++}
++static const struct bin_attribute bin_attr_paf = __BIN_ATTR(paf, 0400, paf_read, NULL, 0);
++
++static void cam_stream_off(struct wcam *c, const char *why)
++{
++	if (c->streaming == 1)
++		front_stream_off(c, why);
++	else if (c->streaming == 2)
++		rear_stream_off(c, why);
++}
++
++static void stream_wd_fn(struct work_struct *w)
++{
++	struct wcam *c = container_of(w, struct wcam, stream_wd.work);
++
++	mutex_lock(&c->lock);
++	if (c->streaming) {
++		if (time_after(jiffies, c->live_j + 3 * HZ))
++			cam_stream_off(c, "nobody is watching");
++		else
++			schedule_delayed_work(&c->stream_wd, HZ);
++	}
++	mutex_unlock(&c->lock);
++}
++
++/* "width height packed frames act gain_max line_ns max_lines bayer":
++ * frames = the receiver's frame counter, 0 = live view is off; line_ns =
++ * one sensor line in ns, max_lines = longest exposure; bayer = colour order
++ * of the first two rows (0 GRBG, 1 RGGB, 2 BGGR, 3 GBRG). Picks the buffer
++ * "live" will give: the one the DMA is not writing now. */
++static ssize_t live_info_show(struct device *dev, struct device_attribute *a, char *buf)
++{
++	struct wcam *c = dev_get_drvdata(dev);
++	u32 n = 0, act = 0;
++	int rear, w, h;
++
++	/* a full-size photo burst holds the lock for about a second: say so instead of waiting */
++	if (!mutex_trylock(&c->lock))
++		return sysfs_emit(buf, "busy\n");
++	rear = c->streaming == 2;
++	if (c->streaming) {
++		void __iomem *b = rear ? c->csis0 : c->csis;
++
++		n = readl(b + 0x100);                            /* FRM_CNT_CH0 */
++		act = readl(b + DMA_ACT_CTRL(0));
++		c->live_off = ((act >> 2) & 1) ? 0 : (rear ? REAR_LIVE_B : LIVE_B);
++		c->live_j = jiffies;
++		if (!n)
++			n = 1;
++	}
++	w = rear ? REAR_W : smodes[0].w;
++	h = rear ? REAR_H : smodes[0].h;
++	mutex_unlock(&c->lock);
++	/* colour order GRBG (0) for both: Samsung's cis-3h1.c, cis-2l2.c and
++	 * cis-imx333.c all set OTF_INPUT_ORDER_BAYER_GR_BG. Build 1832 assumed
++	 * BGGR for the rear and showed purple/grey. */
++	return sysfs_emit(buf, "%d %d 1 %u %u %d %d %d %d\n", w, h, n, (act >> 2) & 7, c->gain_max,
++			  rear ? c->rear_line_ns : 26300, rear ? c->rear_cmax : 1238, 0);
++}
++static DEVICE_ATTR_RO(live_info);
++
++static ssize_t live_read(struct file *f, struct kobject *kobj, const struct bin_attribute *a,
++			 char *buf, loff_t off, size_t count)
++{
++	struct wcam *c = dev_get_drvdata(kobj_to_dev(kobj));
++	size_t len = c->streaming == 2 ? (size_t)REAR_W * 3 / 2 * REAR_H : (size_t)smodes[0].w * 3 / 2 * smodes[0].h;
++
++	if (!c->streaming || !c->buf)
++		return 0;
++	return memory_read_from_buffer(buf, count, &off, (u8 *)c->buf + c->live_off, len);
++}
++static const struct bin_attribute bin_attr_live = __BIN_ATTR(live, 0400, live_read, NULL, 0);
++
++static void boot_probe_fn(struct work_struct *w)
++{
++	struct wcam *c = container_of(w, struct wcam, boot_probe.work);
++
++	mutex_lock(&c->lock);
++	if (front_power_on(c) == 0)
++		front_identify(c);
++	else
++		snprintf(c->front_id, sizeof(c->front_id), "power on failed");
++	front_power_off(c);
++	dev_info(c->dev, "front camera: %s\n", c->front_id);
++	mutex_unlock(&c->lock);
++}
++
++static ssize_t front_show(struct device *dev, struct device_attribute *a, char *buf)
++{
++	struct wcam *c = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%s %s\n", c->front_powered ? "on" : "off", c->front_id);
++}
++
++/* Emergency off, takes no lock: if a capture dies in the kernel (oops), its
++ * task never releases c->lock and the camera supplies would stay on until
++ * power off. wawa-ui writes "1" here when its camera test process dies;
++ * also run at shutdown. Only the sensor side (LDOs, MCLK, reset, CPU idle
++ * request); no CAM-block register is touched. */
++static void front_emergency_off(struct wcam *c, const char *why)
++{
++	dev_warn(c->dev, "emergency camera off (%s)\n", why);
++	if (cpu_latency_qos_request_active(&c->cpu_qos))
++		cpu_latency_qos_remove_request(&c->cpu_qos);
++	c->streaming = 0;
++	c->front_powered = 1;          /* force the full off sequence */
++	front_power_off(c);
++	if (c->rear_rst) {
++		c->rear_powered = 1;
++		rear_power_off(c);
++	}
++}
++
++static ssize_t power_off_store(struct device *dev, struct device_attribute *a,
++			       const char *buf, size_t n)
++{
++	front_emergency_off(dev_get_drvdata(dev), "requested");
++	return n;
++}
++static DEVICE_ATTR_WO(power_off);
++
++static ssize_t front_store(struct device *dev, struct device_attribute *a,
++			   const char *buf, size_t n)
++{
++	struct wcam *c = dev_get_drvdata(dev);
++	int ret = 0;
++
++	mutex_lock(&c->lock);
++	if (!strncmp(buf, "streamoff", 9)) {
++		cam_stream_off(c, "requested");
++		shot_free(c);
++	} else if (!strncmp(buf, "shotfree", 8)) {
++		shot_free(c);
++	} else if (!strncmp(buf, "shot", 4)) {
++		/* full-size photo burst while live view runs: "shot lines gain" (lines as in live view) */
++		int coarse = 600, gain = 64;
++
++		sscanf(buf + 4, "%d %d", &coarse, &gain);
++		if (c->streaming == 1)
++			ret = front_shot(c, clamp(coarse, 5, 1238), clamp(gain, 32, c->gain_max ? c->gain_max : 512));
++		else if (c->streaming == 2)
++			ret = rear_shot(c, clamp(coarse, 4, c->rear_cmax), clamp(gain, 32, c->gain_max ? c->gain_max : 512));
++		else
++			ret = -ENODEV;
++	} else if (!strncmp(buf, "stream", 6)) {
++		int coarse = 600, gain = 64;
++
++		sscanf(buf + 6, "%d %d", &coarse, &gain);
++		rear_stream_off(c, "front camera asked for");
++		ret = front_stream_on(c, clamp(coarse, 5, 1238), clamp(gain, 32, 512));
++	} else if (!strncmp(buf, "rstream", 7)) {
++		/* rear live view: "rstream lines gain" */
++		int coarse = 600, gain = 64;
++
++		sscanf(buf + 7, "%d %d", &coarse, &gain);
++		front_stream_off(c, "rear camera asked for");
++		ret = rear_stream_on(c, clamp(coarse, 4, 1560), clamp(gain, 32, 512));
++		c->live_coarse = clamp(coarse, 4, 1560);
++		c->live_gain = clamp(gain, 32, 512);
++	} else if (!strncmp(buf, "exp", 3) && c->streaming == 2) {
++		int coarse = 600, gain = 64;
++
++		sscanf(buf + 3, "%d %d", &coarse, &gain);
++		ret = rear_exposure(c, coarse, gain);
++		c->live_coarse = clamp(coarse, 4, c->rear_cmax);
++		c->live_gain = clamp(gain, 32, c->gain_max ? c->gain_max : 512);
++	} else if (!strncmp(buf, "exp", 3)) {
++		/* exposure while live: coarse lines, analog gain (32 = 1x) */
++		int coarse = 600, gain = 64;
++
++		sscanf(buf + 3, "%d %d", &coarse, &gain);
++		if (!c->streaming) {
++			ret = -ENODEV;
++		} else {
++			ret = sensor_write(c->fbus, FRONT_ADDR, 0x0104, 0x01, 1);
++			ret |= sensor_write(c->fbus, FRONT_ADDR, 0x0202, clamp(coarse, 5, 1238), 2);
++			ret |= sensor_write(c->fbus, FRONT_ADDR, 0x0204, clamp(gain, 32, c->gain_max ? c->gain_max : 512), 2);
++			ret |= sensor_write(c->fbus, FRONT_ADDR, 0x0104, 0x00, 1);
++			ret = ret ? -EIO : 0;
++			c->live_coarse = clamp(coarse, 5, 1238);
++			c->live_gain = clamp(gain, 32, c->gain_max ? c->gain_max : 512);
++		}
++	} else if (!strncmp(buf, "focus", 5)) {
++		/* lens position while live: 0 = far ... 511 = near */
++		int pos = 120;
++
++		sscanf(buf + 5, "%d", &pos);
++		if (!c->streaming || !c->af_ok)
++			ret = -ENODEV;
++		else
++			ret = af_position(c, pos);
++	} else if (c->streaming) {
++		ret = -EBUSY;                             /* tests wait until live view is closed */
++	} else if (sysfs_streq(buf, "on"))
++		ret = front_power_on(c);
++	else if (sysfs_streq(buf, "off"))
++		front_power_off(c);
++	else if (sysfs_streq(buf, "rprobe")) {
++		/* rear: power on, sensor + companion id, power off (report) */
++		c->rep_n = 0;
++		if (c->rep)
++			c->rep[0] = 0;
++		if (!c->rbus) {
++			c->rbus = adapter_from(c->dev, "wawa,rear-i2c");
++			if (IS_ERR(c->rbus))
++				c->rbus = NULL;
++		}
++		ret = c->rbus ? rear_power_on(c) : -ENODEV;
++		if (!ret)
++			ret = rear_identify(c);
++		rear_power_off(c);
++	} else if (sysfs_streq(buf, "probe")) {
++		ret = front_power_on(c);
++		if (!ret)
++			front_identify(c);
++		front_power_off(c);
++	} else if (!strncmp(buf, "capture", 7)) {
++		/* "capture [coarse lines] [gain] [DMA setting, -1 = try all]" */
++		int coarse = 1000, gain = 64, only = 1, tp = 1;   /* Samsung's: packed RAW10, 30 fps; colour bars */
++
++		sscanf(buf + 7, "%d %d %d %d", &coarse, &gain, &only, &tp);
++		c->test_pattern = tp;
++		coarse = clamp(coarse, 5, 1266 - 0x1c);
++		gain = clamp(gain, 32, 512);
++		if (only >= (int)ARRAY_SIZE(dma_vars))
++			only = -1;
++		ret = front_capture(c, coarse, gain, only);
++	} else if (sysfs_streq(buf, "wipe")) {
++		if (c->buf)
++			memset(c->buf, 0, c->buf_len);
++		if (c->keep)
++			memset(c->keep, 0, 8 << 20);
++		c->frame_len = 0;
++	} else
++		ret = -EINVAL;
++	mutex_unlock(&c->lock);
++	return ret ? ret : n;
++}
++static DEVICE_ATTR_RW(front);
++
++/* report of the last capture (text) */
++static ssize_t report_read(struct file *f, struct kobject *kobj, const struct bin_attribute *a,
++			   char *buf, loff_t off, size_t count)
++{
++	struct wcam *c = dev_get_drvdata(kobj_to_dev(kobj));
++
++	return memory_read_from_buffer(buf, count, &off, c->rep, c->rep_n);
++}
++static const BIN_ATTR_RO(report, REP_MAX);
++
++/* The last frame, root only. the developer asked to see it (2026-12-05 11:21);
++ * wawa-ui saves it to /cache/wawaos and then writes "wipe". */
++static ssize_t frame_read(struct file *f, struct kobject *kobj, const struct bin_attribute *a,
++			  char *buf, loff_t off, size_t count)
++{
++	struct wcam *c = dev_get_drvdata(kobj_to_dev(kobj));
++	ssize_t r;
++
++	mutex_lock(&c->lock);
++	r = c->keep ? memory_read_from_buffer(buf, count, &off, c->keep, c->frame_len) : 0;
++	mutex_unlock(&c->lock);
++	return r;
++}
++static const struct bin_attribute bin_attr_frame = __BIN_ATTR(frame, 0400, frame_read, NULL, 0);
++
++/* "width height packed bytes" of the frame above */
++static ssize_t frame_info_show(struct device *dev, struct device_attribute *a, char *buf)
++{
++	struct wcam *c = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%d %d %d %zu\n", c->frame_w, c->frame_h, c->frame_packed, c->frame_len);
++}
++static DEVICE_ATTR_RO(frame_info);
++
++
++static struct i2c_adapter *adapter_from(struct device *dev, const char *prop)
++{
++	struct device_node *np = of_parse_phandle(dev->of_node, prop, 0);
++	struct i2c_adapter *a;
++
++	if (!np)
++		return ERR_PTR(-EINVAL);
++	a = of_find_i2c_adapter_by_node(np);
++	of_node_put(np);
++	return a ? a : ERR_PTR(-EPROBE_DEFER);
++}
++
++static int wcam_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct wcam *c = devm_kzalloc(dev, sizeof(*c), GFP_KERNEL);
++
++	if (!c)
++		return -ENOMEM;
++	c->dev = dev;
++	mutex_init(&c->lock);
++	c->pmic = adapter_from(dev, "wawa,pmic-i2c");
++	if (IS_ERR(c->pmic))
++		return dev_err_probe(dev, PTR_ERR(c->pmic), "camera PMIC bus\n");
++	c->fbus = adapter_from(dev, "wawa,front-i2c");
++	if (IS_ERR(c->fbus)) {
++		i2c_put_adapter(c->pmic);
++		return dev_err_probe(dev, PTR_ERR(c->fbus), "front camera bus\n");
++	}
++	c->abus = adapter_from(dev, "wawa,front-af-i2c");      /* optional: without it the focus stays fixed */
++	c->mclk1 = devm_clk_get(dev, "mclk1");
++	if (IS_ERR(c->mclk1))
++		return dev_err_probe(dev, PTR_ERR(c->mclk1), "CIS_CLK1\n");
++	c->cam_bus = devm_clk_get(dev, "cam_bus");
++	if (IS_ERR(c->cam_bus))
++		return dev_err_probe(dev, PTR_ERR(c->cam_bus), "CMU_TOP CAM_BUS\n");
++	c->busc_bus = devm_clk_get_optional(dev, "busc_bus");
++	if (IS_ERR(c->busc_bus))
++		c->busc_bus = NULL;
++	c->cmu_busc = devm_ioremap(dev, 0x15A00000, 0x4000);
++	c->cmu_mif = devm_ioremap(dev, 0x16000000, 0x2000);
++	c->cmu_top = devm_ioremap(dev, 0x15A80000, 0x3000);   /* CAM_BUS mux/div written during a capture, rest read only */
++	c->bts_cam[0] = devm_ioremap(dev, 0x15040000, 0x800);   /* BTS trex CAM0 */
++	c->bts_cam[1] = devm_ioremap(dev, 0x15050000, 0x800);   /* BTS trex CAM1 */
++	for (int i = 0; i < 4; i++)
++		c->sn_busc[i] = devm_ioremap(dev, 0x15162000 + 0x10000 * i, 0x400);
++	c->sysreg_bus = devm_ioremap(dev, 0x12C20000, 0x400);   /* SYSREG_CAM low page (DRCG), only while pd_cam on */
++	c->isphq_bus = devm_clk_get(dev, "isphq_bus");
++	if (IS_ERR(c->isphq_bus))
++		return dev_err_probe(dev, PTR_ERR(c->isphq_bus), "CMU_TOP ISPHQ_BUS\n");
++	c->pmu = syscon_regmap_lookup_by_phandle(dev->of_node, "samsung,pmu-syscon");
++	if (IS_ERR(c->pmu))
++		return dev_err_probe(dev, PTR_ERR(c->pmu), "PMU\n");
++	/* mapped only; never touched while pd_cam is off (that would abort) */
++	c->cmu = devm_ioremap(dev, CMU_CAM_BASE, 0x4000);
++	c->sysreg = devm_ioremap(dev, SYSREG_CAM_BASE, 0x1000);
++	c->csis = devm_ioremap(dev, CSIS1_BASE, 0x2000);
++	c->bns = devm_ioremap(dev, BNS_BASE, 0x1000);
++	c->dmac = devm_ioremap(dev, CSIS_DMAC_BASE, 0x1000);
++	c->mmu = devm_ioremap(dev, SYSMMU_CAM0, 0x1000);
++	c->cmu_isphq = devm_ioremap(dev, CMU_ISPHQ_BASE, 0x4000);   /* only touched while pd_isphq is on */
++	c->csis0 = devm_ioremap(dev, 0x12CA0000, 0x2000);   /* rear receiver, only while pd_cam is on */
++	c->rep = devm_kzalloc(dev, REP_MAX, GFP_KERNEL);
++	if (!c->bts_cam[0] || !c->bts_cam[1] || !c->sn_busc[0] || !c->sn_busc[1] || !c->sn_busc[2] || !c->sn_busc[3] || !c->sysreg_bus || !c->cmu_top || !c->cmu_busc || !c->cmu_mif || !c->bns || !c->cmu_isphq || !c->cmu || !c->sysreg || !c->csis || !c->dmac || !c->mmu || !c->rep || !c->csis0)
++		return -ENOMEM;
++	dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
++	c->front_rst = devm_gpiod_get(dev, "front-reset", GPIOD_OUT_LOW);
++	if (IS_ERR(c->front_rst))
++		return dev_err_probe(dev, PTR_ERR(c->front_rst), "front reset gpio\n");
++	/* rear camera: optional, without these the rear stays off */
++	c->rear_rst = devm_gpiod_get_optional(dev, "rear-reset", GPIOD_OUT_LOW);
++	c->comp_rst = devm_gpiod_get_optional(dev, "comp-reset", GPIOD_OUT_LOW);
++	c->ois_rst = devm_gpiod_get_optional(dev, "ois-reset", GPIOD_OUT_LOW);
++	if (IS_ERR(c->rear_rst) || IS_ERR(c->comp_rst) || IS_ERR(c->ois_rst)) {
++		dev_warn(dev, "rear camera reset gpios unavailable\n");
++		c->rear_rst = c->comp_rst = c->ois_rst = NULL;
++	}
++	c->mclk0 = devm_clk_get_optional(dev, "mclk0");
++	c->mclk2 = devm_clk_get_optional(dev, "mclk2");
++	if (IS_ERR(c->mclk0) || IS_ERR(c->mclk2))
++		c->mclk0 = c->mclk2 = NULL;
++	c->pins = devm_pinctrl_get(dev);
++	if (!IS_ERR(c->pins)) {
++		c->rear_on = pinctrl_lookup_state(c->pins, "rear-on");
++		c->rear_off = pinctrl_lookup_state(c->pins, "rear-off");
++		if (IS_ERR(c->rear_on)) c->rear_on = NULL;
++		if (IS_ERR(c->rear_off)) c->rear_off = NULL;
++		if (c->rear_off)
++			pinctrl_select_state(c->pins, c->rear_off);
++		c->front_on = pinctrl_lookup_state(c->pins, "front-on");
++		c->front_off = pinctrl_lookup_state(c->pins, "front-off");
++		if (IS_ERR(c->front_on)) c->front_on = NULL;
++		if (IS_ERR(c->front_off)) c->front_off = NULL;
++		if (c->front_off)
++			pinctrl_select_state(c->pins, c->front_off);
++	}
++	platform_set_drvdata(pdev, c);
++	device_create_file(dev, &dev_attr_front);
++	device_create_bin_file(dev, &bin_attr_report);
++	device_create_bin_file(dev, &bin_attr_frame);
++	device_create_file(dev, &dev_attr_frame_info);
++	device_create_file(dev, &dev_attr_power_off);
++	device_create_file(dev, &dev_attr_live_info);
++	device_create_bin_file(dev, &bin_attr_live);
++	device_create_file(dev, &dev_attr_shot_info);
++	device_create_bin_file(dev, &bin_attr_shot);
++	device_create_bin_file(dev, &bin_attr_paf);
++	INIT_DELAYED_WORK(&c->stream_wd, stream_wd_fn);
++	snprintf(c->front_id, sizeof(c->front_id), "not probed yet");
++	INIT_DELAYED_WORK(&c->boot_probe, boot_probe_fn);
++	schedule_delayed_work(&c->boot_probe, msecs_to_jiffies(4000));
++	dev_info(dev, "wawa-cam ready (front camera probe in 4 s)\n");
++	return 0;
++}
++
++static void wcam_shutdown(struct platform_device *pdev)
++{
++	struct wcam *c = platform_get_drvdata(pdev);
++
++	if (c && (c->front_powered || c->rear_powered))
++		front_emergency_off(c, "shutdown");
++}
++
++static const struct of_device_id wcam_of_match[] = {
++	{ .compatible = "wawaos,exynos8895-cam" },
++	{ }
++};
++
++static struct platform_driver wcam_driver = {
++	.probe = wcam_probe,
++	.shutdown = wcam_shutdown,
++	.driver = { .name = "wawa-cam", .of_match_table = wcam_of_match },
++};
++builtin_platform_driver(wcam_driver);
+diff --git a/drivers/soc/samsung/wawa-cam-rear-setfiles.h b/drivers/soc/samsung/wawa-cam-rear-setfiles.h
+new file mode 100644
+index 0000000..21906ed
+--- /dev/null
++++ b/drivers/soc/samsung/wawa-cam-rear-setfiles.h
+@@ -0,0 +1,462 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/* Copyright (c) 2011 Samsung Electronics Co., Ltd. Generated by
++ * gen_setfiles.py from Samsung's fimc-is-cis-2l2-setB.h and
++ * fimc-is-cis-imx333-setA.h (dreamlte kernel). Do not edit. */
++struct rear_reg { u16 reg, val; u8 len; };
++/* 1590 entries */
++static const struct rear_reg s5k2l2_global[] = {
++	{0x6028,0x2000,2},{0x602a,0xbbf8,2},{0x6f12,0x0000,2},{0x6010,0x0001,2},{0x0000,0x3000,0},{0xfcfc,0x4000,2},
++	{0x6028,0x2000,2},{0x6214,0x7970,2},{0x6218,0x7150,2},{0x0136,0x1a00,2},{0x6028,0x2000,2},{0x6004,0x0001,2},
++	{0x602a,0x87ac,2},{0x6f12,0x0000,2},{0x6f12,0x0000,2},{0x6f12,0x0449,2},{0x6f12,0x0348,2},{0x6f12,0x044a,2},
++	{0x6f12,0x4860,2},{0x6f12,0x101a,2},{0x6f12,0x0881,2},{0x6f12,0x00f0,2},{0x6f12,0xb2b9,2},{0x6f12,0x2000,2},
++	{0x6f12,0x8cb6,2},{0x6f12,0x2000,2},{0x6f12,0x5c20,2},{0x6f12,0x2000,2},{0x6f12,0xa3d4,2},{0x6f12,0x0000,2},
++	{0x6f12,0x0000,2},{0x6f12,0x30b5,2},{0x6f12,0xf64c,2},{0x6f12,0xb0f8,2},{0x6f12,0xe232,2},{0x6f12,0x608c,2},
++	{0x6f12,0x081a,2},{0x6f12,0xa18c,2},{0x6f12,0x401e,2},{0x6f12,0x1944,2},{0x6f12,0x8142,2},{0x6f12,0x01d9,2},
++	{0x6f12,0x0020,2},{0x6f12,0x0346,2},{0x6f12,0xf149,2},{0x6f12,0x9340,2},{0x6f12,0x8887,2},{0x6f12,0x9040,2},
++	{0x6f12,0xf04a,2},{0x6f12,0x99b2,2},{0x6f12,0xd181,2},{0x6f12,0x1082,2},{0x6f12,0xef4d,2},{0x6f12,0xad79,2},
++	{0x6f12,0x002d,2},{0x6f12,0x06d1,2},{0x6f12,0x33b1,2},{0x6f12,0x94f8,2},{0x6f12,0xb730,2},{0x6f12,0x1bb1,2},
++	{0x6f12,0x5181,2},{0x6f12,0x401e,2},{0x6f12,0x9081,2},{0x6f12,0x30bd,2},{0x6f12,0x4ff6,2},{0x6f12,0xff70,2},
++	{0x6f12,0x5081,2},{0x6f12,0xf9e7,2},{0x6f12,0x2de9,2},{0x6f12,0xf041,2},{0x6f12,0x0646,2},{0x6f12,0xe348,2},
++	{0x6f12,0x0d46,2},{0x6f12,0x2438,2},{0x6f12,0x4268,2},{0x6f12,0x140c,2},{0x6f12,0x97b2,2},{0x6f12,0x0022,2},
++	{0x6f12,0x3946,2},{0x6f12,0x2046,2},{0x6f12,0x00f0,2},{0x6f12,0xe7f9,2},{0x6f12,0x2946,2},{0x6f12,0x3046,2},
++	{0x6f12,0x00f0,2},{0x6f12,0xe8f9,2},{0x6f12,0xdc48,2},{0x6f12,0xde49,2},{0x6f12,0x0122,2},{0x6f12,0x808f,2},
++	{0x6f12,0xa1f8,2},{0x6f12,0xbc07,2},{0x6f12,0x3946,2},{0x6f12,0x2046,2},{0x6f12,0xbde8,2},{0x6f12,0xf041,2},
++	{0x6f12,0x00f0,2},{0x6f12,0xd7b9,2},{0x6f12,0x70b5,2},{0x6f12,0x0646,2},{0x6f12,0xd548,2},{0x6f12,0x0022,2},
++	{0x6f12,0x2438,2},{0x6f12,0x8168,2},{0x6f12,0x0c0c,2},{0x6f12,0x8db2,2},{0x6f12,0x2946,2},{0x6f12,0x2046,2},
++	{0x6f12,0x00f0,2},{0x6f12,0xcbf9,2},{0x6f12,0x3046,2},{0x6f12,0x00f0,2},{0x6f12,0xd2f9,2},{0x6f12,0xd249,2},
++	{0x6f12,0x96f8,2},{0x6f12,0xb100,2},{0x6f12,0x0880,2},{0x6f12,0x2946,2},{0x6f12,0x2046,2},{0x6f12,0xbde8,2},
++	{0x6f12,0x7040,2},{0x6f12,0x0122,2},{0x6f12,0x00f0,2},{0x6f12,0xbdb9,2},{0x6f12,0x70b5,2},{0x6f12,0x0646,2},
++	{0x6f12,0xc848,2},{0x6f12,0x0022,2},{0x6f12,0x2438,2},{0x6f12,0xc168,2},{0x6f12,0x0c0c,2},{0x6f12,0x8db2,2},
++	{0x6f12,0x2946,2},{0x6f12,0x2046,2},{0x6f12,0x00f0,2},{0x6f12,0xb1f9,2},{0x6f12,0x3046,2},{0x6f12,0x00f0,2},
++	{0x6f12,0xbdf9,2},{0x6f12,0x26b3,2},{0x6f12,0xc448,2},{0x6f12,0xb0f8,2},{0x6f12,0xa007,2},{0x6f12,0x00b3,2},
++	{0x6f12,0xc248,2},{0x6f12,0x6521,2},{0x6f12,0x90f8,2},{0x6f12,0xe407,2},{0x6f12,0x4843,2},{0x6f12,0xc149,2},
++	{0x6f12,0x01eb,2},{0x6f12,0x8003,2},{0x6f12,0x01f6,2},{0x6f12,0x9c02,2},{0x6f12,0xc049,2},{0x6f12,0xb3f8,2},
++	{0x6f12,0x3202,2},{0x6f12,0x91f8,2},{0x6f12,0xf719,2},{0x6f12,0x32f8,2},{0x6f12,0x1110,2},{0x6f12,0x0844,2},
++	{0x6f12,0x40f4,2},{0x6f12,0x8051,2},{0x6f12,0xbc48,2},{0x6f12,0x0180,2},{0x6f12,0xb3f8,2},{0x6f12,0x3612,2},
++	{0x6f12,0xb94b,2},{0x6f12,0x93f8,2},{0x6f12,0xf939,2},{0x6f12,0x32f8,2},{0x6f12,0x1320,2},{0x6f12,0x1144,2},
++	{0x6f12,0x41f4,2},{0x6f12,0x8051,2},{0x6f12,0x8180,2},{0x6f12,0x2946,2},{0x6f12,0x2046,2},{0x6f12,0xbde8,2},
++	{0x6f12,0x7040,2},{0x6f12,0x0122,2},{0x6f12,0x00f0,2},{0x6f12,0x81b9,2},{0x6f12,0x70b5,2},{0x6f12,0xb24d,2},
++	{0x6f12,0x41f2,2},{0x6f12,0xf046,2},{0x6f12,0x1544,2},{0x6f12,0x049c,2},{0x6f12,0xad5d,2},{0x6f12,0x0db9,2},
++	{0x6f12,0x1b78,2},{0x6f12,0x03b1,2},{0x6f12,0x0123,2},{0x6f12,0x2370,2},{0x6f12,0xae4b,2},{0x6f12,0x03eb,2},
++	{0x6f12,0xc203,2},{0x6f12,0xb3f8,2},{0x6f12,0xd630,2},{0x6f12,0x2381,2},{0x6f12,0x90f8,2},{0x6f12,0xcc50,2},
++	{0x6f12,0x1346,2},{0x6f12,0x05b1,2},{0x6f12,0x0223,2},{0x6f12,0xa94d,2},{0x6f12,0x03eb,2},{0x6f12,0xc303,2},
++	{0x6f12,0x05eb,2},{0x6f12,0x8303,2},{0x6f12,0x1b79,2},{0x6f12,0x53b1,2},{0x6f12,0x9f4b,2},{0x6f12,0xb3f8,2},
++	{0x6f12,0xb855,2},{0x6f12,0x9a4b,2},{0x6f12,0x1b78,2},{0x6f12,0x03f5,2},{0x6f12,0xfc63,2},{0x6f12,0x9d42,2},
++	{0x6f12,0x01d9,2},{0x6f12,0x0123,2},{0x6f12,0x2370,2},{0x6f12,0x90f8,2},{0x6f12,0x2830,2},{0x6f12,0x03b1,2},
++	{0x6f12,0x0123,2},{0x6f12,0x6370,2},{0x6f12,0x90f8,2},{0x6f12,0x1833,2},{0x6f12,0xe370,2},{0x6f12,0x90f8,2},
++	{0x6f12,0x1703,2},{0x6f12,0xa070,2},{0x6f12,0x01eb,2},{0x6f12,0x8200,2},{0x6f12,0xd0f8,2},{0x6f12,0x2c11,2},
++	{0x6f12,0xc1f3,2},{0x6f12,0x8f11,2},{0x6f12,0xa180,2},{0x6f12,0xd0f8,2},{0x6f12,0x3401,2},{0x6f12,0xc0f3,2},
++	{0x6f12,0x8f10,2},{0x6f12,0xe080,2},{0x6f12,0x70bd,2},{0x6f12,0x0346,2},{0x6f12,0x30b5,2},{0x6f12,0x8c48,2},
++	{0x6f12,0xb0f8,2},{0x6f12,0xd007,2},{0x6f12,0x0844,2},{0x6f12,0x8949,2},{0x6f12,0xb1f8,2},{0x6f12,0x6e40,2},
++	{0x6f12,0x001b,2},{0x6f12,0x854c,2},{0x6f12,0x00b2,2},{0x6f12,0xe087,2},{0x6f12,0x01eb,2},{0x6f12,0x4304,2},
++	{0x6f12,0x101a,2},{0x6f12,0xb4f9,2},{0x6f12,0x7e40,2},{0x6f12,0x2044,2},{0x6f12,0x864c,2},{0x6f12,0x9840,2},
++	{0x6f12,0xd4f8,2},{0x6f12,0x0459,2},{0x6f12,0x0524,2},{0x6f12,0x9c40,2},{0x6f12,0x2c44,2},{0x6f12,0x8442,2},
++	{0x6f12,0x04dd,2},{0x6f12,0x91f8,2},{0x6f12,0x7010,2},{0x6f12,0x9a40,2},{0x6f12,0x09b1,2},{0x6f12,0x1044,2},
++	{0x6f12,0x30bd,2},{0x6f12,0x1046,2},{0x6f12,0x30bd,2},{0x6f12,0xf0b5,2},{0x6f12,0x7b4c,2},{0x6f12,0x03eb,2},
++	{0x6f12,0x400c,2},{0x6f12,0xb4f8,2},{0x6f12,0x5049,2},{0x6f12,0x8c42,2},{0x6f12,0x784c,2},{0x6f12,0x02d1,2},
++	{0x6f12,0xd4f8,2},{0x6f12,0x5449,2},{0x6f12,0x01e0,2},{0x6f12,0xd4f8,2},{0x6f12,0x7049,2},{0x6f12,0xdff8,2},
++	{0x6f12,0xc4e1,2},{0x6f12,0x1702,2},{0x6f12,0x9ef8,2},{0x6f12,0x0250,2},{0x6f12,0x0db1,2},{0x6f12,0x2646,2},
++	{0x6f12,0x01e0,2},{0x6f12,0x4ff4,2},{0x6f12,0x8056,2},{0x6f12,0xb7fb,2},{0x6f12,0xf6f7,2},{0x6f12,0x03eb,2},
++	{0x6f12,0x4000,2},{0x6f12,0xbef8,2},{0x6f12,0x0460,2},{0x6f12,0xb0f9,2},{0x6f12,0x8200,2},{0x6f12,0xa1f5,2},
++	{0x6f12,0x8071,2},{0x6f12,0x4843,2},{0x6f12,0xb742,2},{0x6f12,0x18d9,2},{0x6f12,0xbcf9,2},{0x6f12,0x0230,2},
++	{0x6f12,0x0012,2},{0x6f12,0x7043,2},{0x6f12,0x5943,2},{0x6f12,0xc6eb,2},{0x6f12,0x1216,2},{0x6f12,0x0912,2},
++	{0x6f12,0x0012,2},{0x6f12,0x4e43,2},{0x6f12,0x310a,2},{0x6f12,0x25b1,2},{0x6f12,0x6043,2},{0x6f12,0xb0fb,2},
++	{0x6f12,0xf2f0,2},{0x6f12,0x6143,2},{0x6f12,0x03e0,2},{0x6f12,0x0003,2},{0x6f12,0xb0fb,2},{0x6f12,0xf2f0,2},
++	{0x6f12,0x0903,2},{0x6f12,0xb1fb,2},{0x6f12,0xf2f1,2},{0x6f12,0x0844,2},{0x6f12,0xf0bd,2},{0x6f12,0x0012,2},
++	{0x6f12,0xf0bd,2},{0x6f12,0x70b5,2},{0x6f12,0x0446,2},{0x6f12,0x5748,2},{0x6f12,0x0022,2},{0x6f12,0x2438,2},
++	{0x6f12,0xc069,2},{0x6f12,0x86b2,2},{0x6f12,0x050c,2},{0x6f12,0x3146,2},{0x6f12,0x2846,2},{0x6f12,0x00f0,2},
++	{0x6f12,0xd0f8,2},{0x6f12,0x2046,2},{0x6f12,0x00f0,2},{0x6f12,0xe1f8,2},{0x6f12,0x94f8,2},{0x6f12,0x2500,2},
++	{0x6f12,0x8107,2},{0x6f12,0x4f48,2},{0x6f12,0x04d5,2},{0x6f12,0x6188,2},{0x6f12,0x4078,2},{0x6f12,0x0844,2},
++	{0x6f12,0x6080,2},{0x6f12,0x03e0,2},{0x6f12,0xe188,2},{0x6f12,0x4078,2},{0x6f12,0x081a,2},{0x6f12,0xe080,2},
++	{0x6f12,0x3146,2},{0x6f12,0x2846,2},{0x6f12,0xbde8,2},{0x6f12,0x7040,2},{0x6f12,0x0122,2},{0x6f12,0x00f0,2},
++	{0x6f12,0xb8b8,2},{0x6f12,0x2de9,2},{0x6f12,0xf041,2},{0x6f12,0x0646,2},{0x6f12,0x4548,2},{0x6f12,0x0022,2},
++	{0x6f12,0x2438,2},{0x6f12,0x006a,2},{0x6f12,0x85b2,2},{0x6f12,0x040c,2},{0x6f12,0x2946,2},{0x6f12,0x2046,2},
++	{0x6f12,0x00f0,2},{0x6f12,0xabf8,2},{0x6f12,0x3046,2},{0x6f12,0x00f0,2},{0x6f12,0xc1f8,2},{0x6f12,0x4948,2},
++	{0x6f12,0x0068,2},{0x6f12,0x0088,2},{0x6f12,0xa0f5,2},{0x6f12,0x0051,2},{0x6f12,0xc239,2},{0x6f12,0x29d1,2},
++	{0x6f12,0x3e49,2},{0x6f12,0xf008,2},{0x6f12,0x3a4e,2},{0x6f12,0xd1f8,2},{0x6f12,0xe810,2},{0x6f12,0x4843,2},
++	{0x6f12,0xf188,2},{0x6f12,0x400b,2},{0x6f12,0x01b3,2},{0x6f12,0x3189,2},{0x6f12,0x8142,2},{0x6f12,0x01d3,2},
++	{0x6f12,0x0020,2},{0x6f12,0x03e0,2},{0x6f12,0x7189,2},{0x6f12,0x8142,2},{0x6f12,0x02d8,2},{0x6f12,0x0220,2},
++	{0x6f12,0x86f8,2},{0x6f12,0x4000,2},{0x6f12,0x96f8,2},{0x6f12,0x4000,2},{0x6f12,0x0022,2},{0x6f12,0x0c27,2},
++	{0x6f12,0x8119,2},{0x6f12,0x08e0,2},{0x6f12,0x07eb,2},{0x6f12,0x4000,2},{0x6f12,0x03f1,2},{0x6f12,0x8043,2},
++	{0x6f12,0x085a,2},{0x6f12,0x1880,2},{0x6f12,0x521c,2},{0x6f12,0x082a,2},{0x6f12,0x06d2,2},{0x6f12,0x02eb,2},
++	{0x6f12,0x4200,2},{0x6f12,0x06eb,2},{0x6f12,0x4003,2},{0x6f12,0x1b8a,2},{0x6f12,0x002b,2},{0x6f12,0xefd1,2},
++	{0x6f12,0x2946,2},{0x6f12,0x2046,2},{0x6f12,0xbde8,2},{0x6f12,0xf041,2},{0x6f12,0x0122,2},{0x6f12,0x00f0,2},
++	{0x6f12,0x70b8,2},{0x6f12,0x10b5,2},{0x6f12,0x0022,2},{0x6f12,0xaff2,2},{0x6f12,0x5b31,2},{0x6f12,0x2c48,2},
++	{0x6f12,0x00f0,2},{0x6f12,0x87f8,2},{0x6f12,0x1f4c,2},{0x6f12,0x243c,2},{0x6f12,0x0122,2},{0x6f12,0xaff2,2},
++	{0x6f12,0x2131,2},{0x6f12,0x2060,2},{0x6f12,0x2948,2},{0x6f12,0x00f0,2},{0x6f12,0x7ef8,2},{0x6f12,0x0022,2},
++	{0x6f12,0xaff2,2},{0x6f12,0xf121,2},{0x6f12,0x6060,2},{0x6f12,0x2648,2},{0x6f12,0x00f0,2},{0x6f12,0x77f8,2},
++	{0x6f12,0x0022,2},{0x6f12,0xaff2,2},{0x6f12,0xcd21,2},{0x6f12,0xa060,2},{0x6f12,0x2448,2},{0x6f12,0x00f0,2},
++	{0x6f12,0x70f8,2},{0x6f12,0x0022,2},{0x6f12,0xaff2,2},{0x6f12,0x6121,2},{0x6f12,0xe060,2},{0x6f12,0x2148,2},
++	{0x6f12,0x00f0,2},{0x6f12,0x69f8,2},{0x6f12,0x0022,2},{0x6f12,0xaff2,2},{0x6f12,0xef11,2},{0x6f12,0x2061,2},
++	{0x6f12,0x1f48,2},{0x6f12,0x00f0,2},{0x6f12,0x62f8,2},{0x6f12,0x0022,2},{0x6f12,0xaff2,2},{0x6f12,0xb311,2},
++	{0x6f12,0x6061,2},{0x6f12,0x1c48,2},{0x6f12,0x00f0,2},{0x6f12,0x5bf8,2},{0x6f12,0x0022,2},{0x6f12,0xaff2,2},
++	{0x6f12,0x4311,2},{0x6f12,0xa061,2},{0x6f12,0x1a48,2},{0x6f12,0x00f0,2},{0x6f12,0x54f8,2},{0x6f12,0x0022,2},
++	{0x6f12,0xaff2,2},{0x6f12,0x0711,2},{0x6f12,0xe061,2},{0x6f12,0x1748,2},{0x6f12,0x00f0,2},{0x6f12,0x4df8,2},
++	{0x6f12,0x2062,2},{0x6f12,0x10bd,2},{0x6f12,0x0000,2},{0x6f12,0x2000,2},{0x6f12,0x0ae0,2},{0x6f12,0x2000,2},
++	{0x6f12,0x8c74,2},{0x6f12,0x4000,2},{0x6f12,0xf000,2},{0x6f12,0x2000,2},{0x6f12,0x0a40,2},{0x6f12,0x2000,2},
++	{0x6f12,0x5d00,2},{0x6f12,0x4000,2},{0x6f12,0x6b56,2},{0x6f12,0x2000,2},{0x6f12,0x68f0,2},{0x6f12,0x2000,2},
++	{0x6f12,0x0bb0,2},{0x6f12,0x4000,2},{0x6f12,0xf66e,2},{0x6f12,0x2000,2},{0x6f12,0x7220,2},{0x6f12,0x2000,2},
++	{0x6f12,0x5900,2},{0x6f12,0x2000,2},{0x6f12,0x8720,2},{0x6f12,0x2000,2},{0x6f12,0x0300,2},{0x6f12,0x0001,2},
++	{0x6f12,0x14e7,2},{0x6f12,0x0000,2},{0x6f12,0x5059,2},{0x6f12,0x0000,2},{0x6f12,0x512f,2},{0x6f12,0x0000,2},
++	{0x6f12,0xfb2b,2},{0x6f12,0x0000,2},{0x6f12,0xd02d,2},{0x6f12,0x0000,2},{0x6f12,0x724f,2},{0x6f12,0x0000,2},
++	{0x6f12,0xe959,2},{0x6f12,0x0000,2},{0x6f12,0x287f,2},{0x6f12,0x0001,2},{0x6f12,0x0631,2},{0x6f12,0x45f6,2},
++	{0x6f12,0x576c,2},{0x6f12,0xc0f2,2},{0x6f12,0x000c,2},{0x6f12,0x6047,2},{0x6f12,0x45f2,2},{0x6f12,0x590c,2},
++	{0x6f12,0xc0f2,2},{0x6f12,0x000c,2},{0x6f12,0x6047,2},{0x6f12,0x45f2,2},{0x6f12,0x2f1c,2},{0x6f12,0xc0f2,2},
++	{0x6f12,0x000c,2},{0x6f12,0x6047,2},{0x6f12,0x4ff6,2},{0x6f12,0x2b3c,2},{0x6f12,0xc0f2,2},{0x6f12,0x000c,2},
++	{0x6f12,0x6047,2},{0x6f12,0x42f6,2},{0x6f12,0x7f0c,2},{0x6f12,0xc0f2,2},{0x6f12,0x000c,2},{0x6f12,0x6047,2},
++	{0x6f12,0x40f2,2},{0x6f12,0x316c,2},{0x6f12,0xc0f2,2},{0x6f12,0x010c,2},{0x6f12,0x6047,2},{0x6f12,0x43f2,2},
++	{0x6f12,0x7b5c,2},{0x6f12,0xc0f2,2},{0x6f12,0x000c,2},{0x6f12,0x6047,2},{0x6f12,0x0000,2},{0x6004,0x0000,2},
++	{0x0208,0x0000,2},{0x6028,0x2000,2},{0x602a,0x16b0,2},{0x6f12,0x004e,2},{0x6f12,0x004e,2},{0x602a,0x167e,2},
++	{0x6f12,0x0018,2},{0x602a,0x1682,2},{0x6f12,0x0010,2},{0x602a,0x16a0,2},{0x6f12,0x2101,2},{0x602a,0x1664,2},
++	{0x6f12,0x0100,2},{0x602a,0x2a9a,2},{0x6f12,0x0100,2},{0x6f12,0x1000,2},{0x6f12,0x1000,2},{0x6f12,0x0fd0,2},
++	{0x602a,0x2ac2,2},{0x6f12,0x0100,2},{0x6f12,0x1000,2},{0x6f12,0x1000,2},{0x6f12,0x0fd0,2},{0x602a,0x2aea,2},
++	{0x6f12,0x0100,2},{0x6f12,0x1000,2},{0x6f12,0x1000,2},{0x6f12,0x0fd0,2},{0x602a,0x2b12,2},{0x6f12,0x0100,2},
++	{0x6f12,0x1000,2},{0x6f12,0x1000,2},{0x6f12,0x0fd0,2},{0x602a,0x2b3a,2},{0x6f12,0x0100,2},{0x6f12,0x1000,2},
++	{0x6f12,0x1000,2},{0x6f12,0x0fd0,2},{0x602a,0x2b62,2},{0x6f12,0x0100,2},{0x6f12,0x1000,2},{0x6f12,0x1000,2},
++	{0x6f12,0x0fd0,2},{0x602a,0x2b8a,2},{0x6f12,0x0100,2},{0x6f12,0x1000,2},{0x6f12,0x1000,2},{0x6f12,0x0fd0,2},
++	{0x602a,0x2bb2,2},{0x6f12,0x0100,2},{0x6f12,0x1000,2},{0x6f12,0x1000,2},{0x6f12,0x0fd0,2},{0x602a,0x3568,2},
++	{0x6f12,0x0100,2},{0x602a,0x402c,2},{0x6f12,0x0100,2},{0x602a,0x4af0,2},{0x6f12,0x0100,2},{0x602a,0x35c4,2},
++	{0x6f12,0xffd8,2},{0x602a,0x35f6,2},{0x6f12,0xffd8,2},{0x602a,0x35ba,2},{0x6f12,0xffd8,2},{0x602a,0x35ec,2},
++	{0x6f12,0xffd8,2},{0x602a,0x35b0,2},{0x6f12,0xffd8,2},{0x602a,0x35e2,2},{0x6f12,0xffd8,2},{0x602a,0x35a6,2},
++	{0x6f12,0xffd8,2},{0x602a,0x35d8,2},{0x6f12,0xffd8,2},{0x602a,0x4088,2},{0x6f12,0xffd8,2},{0x602a,0x40ba,2},
++	{0x6f12,0xffd8,2},{0x602a,0x407e,2},{0x6f12,0xffd8,2},{0x602a,0x40b0,2},{0x6f12,0xffd8,2},{0x602a,0x4074,2},
++	{0x6f12,0xffd8,2},{0x602a,0x40a6,2},{0x6f12,0xffd8,2},{0x602a,0x406a,2},{0x6f12,0xffd8,2},{0x602a,0x409c,2},
++	{0x6f12,0xffd8,2},{0x602a,0x4b4c,2},{0x6f12,0xffcd,2},{0x602a,0x4b7e,2},{0x6f12,0xffcd,2},{0x602a,0x4b42,2},
++	{0x6f12,0xffcd,2},{0x602a,0x4b74,2},{0x6f12,0xffcd,2},{0x602a,0x4b38,2},{0x6f12,0xffcd,2},{0x602a,0x4b6a,2},
++	{0x6f12,0xffcd,2},{0x602a,0x4b2e,2},{0x6f12,0xffcd,2},{0x602a,0x4b60,2},{0x6f12,0xffcd,2},{0x0200,0x0100,2},
++	{0x0202,0x0100,2},{0x0224,0x0100,2},{0x0226,0x0100,2},{0x6028,0x2000,2},{0x602a,0x0b52,2},{0x6f12,0x0001,2},
++	{0x6f12,0x0001,2},{0x602a,0x1686,2},{0x6f12,0x0328,2},{0x602a,0x4c54,2},{0x6f12,0x0000,2},{0x602a,0x4c58,2},
++	{0x6f12,0x0000,2},{0x602a,0x4c5c,2},{0x6f12,0x010f,2},{0x602a,0x09a0,2},{0x6f12,0x0100,2},{0x602a,0x09ae,2},
++	{0x6f12,0xf408,2},{0x6004,0x0001,2},{0x602a,0x8c7c,2},{0x6f12,0x0103,2},{0x6f12,0x0103,2},{0x6f12,0x0000,2},
++	{0x6f12,0x0101,2},{0x6f12,0xd004,2},{0x6f12,0x0000,2},{0x6f12,0x0101,2},{0x6f12,0xd804,2},{0x6f12,0x0011,2},
++	{0x6f12,0x0013,2},{0x6f12,0xd0d0,2},{0x6f12,0x0011,2},{0x6f12,0x0013,2},{0x6f12,0xd8d0,2},{0x6f12,0x0000,2},
++	{0x6f12,0x0000,2},{0x6f12,0x0000,2},{0x6f12,0x0000,2},{0x6f12,0x0000,2},{0x6f12,0x0000,2},{0x6f12,0x0000,2},
++	{0x6f12,0x0000,2},{0x6f12,0x0000,2},{0x6f12,0x0000,2},{0x6f12,0x0000,2},{0x6f12,0x0000,2},{0x6004,0x0000,2},
++	{0x602a,0x1668,2},{0x6f12,0x0183,2},{0x6f12,0x07ff,2},{0x602a,0x16b4,2},{0x6f12,0x54c2,2},{0x602a,0x168e,2},
++	{0x6f12,0x0030,2},{0x6f12,0x0c18,2},{0x6f12,0x0c18,2},{0x602a,0x169c,2},{0x6f12,0x0c30,2},{0x6f12,0x0c30,2},
++	{0x602a,0x168a,2},{0x6f12,0x001b,2},{0x602a,0x1640,2},{0x6f12,0x0505,2},{0x6f12,0x070e,2},{0x602a,0x1648,2},
++	{0x6f12,0x0505,2},{0x6f12,0x070e,2},{0x602a,0x1650,2},{0x6f12,0x0a0a,2},{0x6f12,0x0a0a,2},{0x602a,0x1658,2},
++	{0x6f12,0x0a0a,2},{0x6f12,0x0a0a,2},{0x602a,0x1630,2},{0x6f12,0x0c12,2},{0x6f12,0x1c1c,2},{0x602a,0x1638,2},
++	{0x6f12,0x0c12,2},{0x6f12,0x1c1c,2},{0x602a,0x15e4,2},{0x6f12,0x0001,2},{0x6f12,0x0101,2},{0x6f12,0x0202,2},
++	{0x6f12,0x0302,2},{0x602a,0x0bca,2},{0x6f12,0x0420,2},{0x6f12,0x0420,2},{0x6f12,0x0418,2},{0x602a,0x0bd8,2},
++	{0x6f12,0x000a,2},{0x6f12,0x0006,2},{0x6f12,0x0006,2},{0x6f12,0x0004,2},{0x602a,0x16bc,2},{0x6f12,0x0100,2},
++	{0x602a,0x0a10,2},{0x6f12,0x0064,2},{0x602a,0x0c16,2},{0x6f12,0x01d8,2},{0x6004,0x0001,2},{0x602a,0x0c28,2},
++	{0x6f12,0x019d,2},{0x6f12,0x0114,2},{0x6f12,0x0107,2},{0x6f12,0x00bf,2},{0x6f12,0x01d5,2},{0x6f12,0x014c,2},
++	{0x6f12,0x013f,2},{0x6f12,0x00f7,2},{0x6f12,0x019c,2},{0x6f12,0x0113,2},{0x6f12,0x0106,2},{0x6f12,0x00be,2},
++	{0x6f12,0x01d6,2},{0x6f12,0x014d,2},{0x6f12,0x0140,2},{0x6f12,0x00f8,2},{0x6f12,0x0094,2},{0x6f12,0x0072,2},
++	{0x6f12,0x0086,2},{0x6f12,0x010f,2},{0x6f12,0x007f,2},{0x6f12,0x005d,2},{0x6f12,0x0071,2},{0x6f12,0x00fa,2},
++	{0x6f12,0x0069,2},{0x6f12,0x005b,2},{0x6f12,0x005b,2},{0x6f12,0x005b,2},{0x6004,0x0000,2},{0x602a,0x0c68,2},
++	{0x6f12,0x008d,2},{0x6f12,0x006b,2},{0x6f12,0x007f,2},{0x6f12,0x0108,2},{0x6f12,0x0086,2},{0x6f12,0x0064,2},
++	{0x6f12,0x0078,2},{0x6f12,0x0101,2},{0x6f12,0x0062,2},{0x6f12,0x0054,2},{0x6f12,0x0054,2},{0x6f12,0x0054,2},
++	{0x602a,0x0c88,2},{0x6f12,0x0063,2},{0x6f12,0x0055,2},{0x6f12,0x0055,2},{0x6f12,0x0055,2},{0x602a,0x0c98,2},
++	{0x6f12,0x008d,2},{0x6f12,0x006b,2},{0x6f12,0x007f,2},{0x6f12,0x0108,2},{0x6f12,0x0086,2},{0x6f12,0x0064,2},
++	{0x6f12,0x0078,2},{0x6f12,0x0101,2},{0x6f12,0x0062,2},{0x6f12,0x0054,2},{0x6f12,0x0054,2},{0x6f12,0x0054,2},
++	{0x602a,0x0cc0,2},{0x6f12,0x019b,2},{0x6f12,0x0112,2},{0x6f12,0x0105,2},{0x6f12,0x00bd,2},{0x602a,0x0cca,2},
++	{0x6f12,0x0282,2},{0x6f12,0x0261,2},{0x6f12,0x01d5,2},{0x6f12,0x019d,2},{0x6f12,0x0114,2},{0x6f12,0x0107,2},
++	{0x6f12,0x00bf,2},{0x602a,0x0cda,2},{0x6f12,0x0280,2},{0x6f12,0x025f,2},{0x6f12,0x01d3,2},{0x6f12,0x019b,2},
++	{0x6f12,0x0112,2},{0x6f12,0x0105,2},{0x6f12,0x00bd,2},{0x6f12,0x01f3,2},{0x6f12,0x016a,2},{0x6f12,0x015d,2},
++	{0x6f12,0x0113,2},{0x602a,0x0cf8,2},{0x6f12,0x00df,2},{0x6f12,0x005a,2},{0x602a,0x0d08,2},{0x6f12,0x00d6,2},
++	{0x6f12,0x0051,2},{0x602a,0x0d18,2},{0x6f12,0x00dd,2},{0x6f12,0x0058,2},{0x602a,0x0d20,2},{0x6f12,0x0018,2},
++	{0x6f12,0x0018,2},{0x6f12,0x0018,2},{0x6f12,0x0018,2},{0x6f12,0x0193,2},{0x6f12,0x010a,2},{0x6f12,0x00fd,2},
++	{0x6f12,0x00ba,2},{0x602a,0x0d38,2},{0x6f12,0x0012,2},{0x6f12,0x0012,2},{0x6f12,0x0012,2},{0x6f12,0x0010,2},
++	{0x6f12,0x01d5,2},{0x6f12,0x014c,2},{0x6f12,0x013f,2},{0x6f12,0x00f7,2},{0x6f12,0x01eb,2},{0x6f12,0x0162,2},
++	{0x6f12,0x0155,2},{0x6f12,0x010b,2},{0x6f12,0x0000,2},{0x6f12,0x0000,2},{0x6f12,0x0000,2},{0x6f12,0x0000,2},
++	{0x6f12,0x0000,2},{0x6f12,0x0000,2},{0x6f12,0x0000,2},{0x6f12,0x0000,2},{0x602a,0x0d6e,2},{0x6f12,0x01d8,2},
++	{0x6f12,0x0012,2},{0x6f12,0x0012,2},{0x6f12,0x0012,2},{0x6f12,0x0012,2},{0x602a,0x0d7c,2},{0x6f12,0x0007,2},
++	{0x602a,0x0d8e,2},{0x6f12,0x01d8,2},{0x602a,0x0d9e,2},{0x6f12,0x01d8,2},{0x602a,0x0daa,2},{0x6f12,0x0282,2},
++	{0x6f12,0x0261,2},{0x6f12,0x01d5,2},{0x602a,0x0dba,2},{0x6f12,0x0282,2},{0x6f12,0x0261,2},{0x6f12,0x01d5,2},
++	{0x6f12,0x015f,2},{0x6f12,0x00da,2},{0x6f12,0x00cd,2},{0x6f12,0x008d,2},{0x6f12,0x0193,2},{0x6f12,0x010a,2},
++	{0x6f12,0x00fd,2},{0x6f12,0x00bb,2},{0x6f12,0x026d,2},{0x6f12,0x01e4,2},{0x6f12,0x01c3,2},{0x6f12,0x013a,2},
++	{0x6004,0x0001,2},{0x602a,0x0dda,2},{0x6f12,0x027e,2},{0x6f12,0x025d,2},{0x6f12,0x01d1,2},{0x6f12,0x019b,2},
++	{0x6f12,0x0112,2},{0x6f12,0x0105,2},{0x6f12,0x00c2,2},{0x6f12,0x01ad,2},{0x6f12,0x0124,2},{0x6f12,0x0117,2},
++	{0x6f12,0x00d4,2},{0x6f12,0x01a0,2},{0x6f12,0x0117,2},{0x6f12,0x010a,2},{0x6f12,0x00c7,2},{0x6f12,0x01b2,2},
++	{0x6f12,0x0129,2},{0x6f12,0x011c,2},{0x6f12,0x00d9,2},{0x6f12,0x01a5,2},{0x6f12,0x011c,2},{0x6f12,0x010f,2},
++	{0x6f12,0x00cc,2},{0x6f12,0x01b2,2},{0x6f12,0x0129,2},{0x6f12,0x011c,2},{0x6f12,0x00d9,2},{0x6f12,0x019b,2},
++	{0x6f12,0x0112,2},{0x6f12,0x0105,2},{0x6f12,0x00c2,2},{0x6f12,0x019e,2},{0x6f12,0x0115,2},{0x6f12,0x0108,2},
++	{0x6f12,0x00c5,2},{0x6004,0x0000,2},{0x602a,0x0e30,2},{0x6f12,0x01a3,2},{0x6f12,0x011a,2},{0x6f12,0x010d,2},
++	{0x6f12,0x00ca,2},{0x6f12,0x01b2,2},{0x6f12,0x0129,2},{0x6f12,0x011c,2},{0x6f12,0x00d9,2},{0x602a,0x0e50,2},
++	{0x6f12,0x019b,2},{0x6f12,0x0112,2},{0x6f12,0x0105,2},{0x6f12,0x00c2,2},{0x6f12,0x019e,2},{0x6f12,0x0115,2},
++	{0x6f12,0x0108,2},{0x6f12,0x00c5,2},{0x6f12,0x00fc,2},{0x6f12,0x0077,2},{0x6f12,0x0074,2},{0x6f12,0x0074,2},
++	{0x6f12,0x0196,2},{0x6f12,0x010d,2},{0x6f12,0x0100,2},{0x6f12,0x00bd,2},{0x6f12,0x026b,2},{0x6f12,0x01e2,2},
++	{0x6f12,0x01c1,2},{0x6f12,0x0138,2},{0x602a,0x0e7a,2},{0x6f12,0x0280,2},{0x6f12,0x025f,2},{0x6f12,0x01d2,2},
++	{0x6004,0x0001,2},{0x602a,0x0e90,2},{0x6f12,0x019a,2},{0x6f12,0x0111,2},{0x6f12,0x0104,2},{0x6f12,0x00c1,2},
++	{0x6f12,0x01b0,2},{0x6f12,0x0127,2},{0x6f12,0x011a,2},{0x6f12,0x00d6,2},{0x6f12,0x01b2,2},{0x6f12,0x0129,2},
++	{0x6f12,0x011c,2},{0x6f12,0x00d8,2},{0x6f12,0x01c8,2},{0x6f12,0x013f,2},{0x6f12,0x0132,2},{0x6f12,0x00ed,2},
++	{0x6f12,0x01ca,2},{0x6f12,0x0141,2},{0x6f12,0x0134,2},{0x6f12,0x00ef,2},{0x6f12,0x01e0,2},{0x6f12,0x0157,2},
++	{0x6f12,0x014a,2},{0x6f12,0x0104,2},{0x6f12,0x01e3,2},{0x6f12,0x015a,2},{0x6f12,0x014d,2},{0x6f12,0x0107,2},
++	{0x6f12,0x01f9,2},{0x6f12,0x0170,2},{0x6004,0x0000,2},{0x602a,0x0ece,2},{0x6f12,0x011c,2},{0x6f12,0x01fb,2},
++	{0x6f12,0x0172,2},{0x6004,0x0001,2},{0x602a,0x0ed6,2},{0x6f12,0x011e,2},{0x6f12,0x0211,2},{0x6f12,0x0188,2},
++	{0x6f12,0x017b,2},{0x6f12,0x0133,2},{0x6f12,0x0213,2},{0x6f12,0x018a,2},{0x6f12,0x017d,2},{0x6f12,0x0135,2},
++	{0x6f12,0x0229,2},{0x6f12,0x01a0,2},{0x6f12,0x0193,2},{0x6f12,0x014a,2},{0x6f12,0x022b,2},{0x6f12,0x01a2,2},
++	{0x6f12,0x0195,2},{0x6f12,0x014c,2},{0x6f12,0x0241,2},{0x6f12,0x01b8,2},{0x6f12,0x01ab,2},{0x6f12,0x0161,2},
++	{0x6f12,0x0243,2},{0x6f12,0x01ba,2},{0x6f12,0x01ad,2},{0x6f12,0x0163,2},{0x6f12,0x0259,2},{0x6f12,0x01d0,2},
++	{0x6f12,0x01c3,2},{0x6f12,0x0178,2},{0x6004,0x0000,2},{0x602a,0x0f12,2},{0x6f12,0x0237,2},{0x6f12,0x0217,2},
++	{0x6f12,0x018b,2},{0x602a,0x0f1a,2},{0x6f12,0x024d,2},{0x6f12,0x022d,2},{0x6f12,0x01a0,2},{0x602a,0x0f22,2},
++	{0x6f12,0x024f,2},{0x6f12,0x022f,2},{0x6f12,0x01a2,2},{0x602a,0x0f2a,2},{0x6f12,0x0265,2},{0x6f12,0x0245,2},
++	{0x6f12,0x01b7,2},{0x602a,0x0f32,2},{0x6f12,0x0267,2},{0x6f12,0x0247,2},{0x6f12,0x01b9,2},{0x602a,0x0f3a,2},
++	{0x6f12,0x027d,2},{0x6f12,0x025d,2},{0x6f12,0x01ce,2},{0x602a,0x0fb0,2},{0x6f12,0x019b,2},{0x6f12,0x0112,2},
++	{0x6f12,0x0105,2},{0x6f12,0x00c2,2},{0x6f12,0x01b2,2},{0x6f12,0x0129,2},{0x6f12,0x011c,2},{0x6f12,0x00d9,2},
++	{0x602a,0x0fd0,2},{0x6f12,0x019b,2},{0x6f12,0x0112,2},{0x6f12,0x0105,2},{0x6f12,0x00c2,2},{0x6f12,0x019e,2},
++	{0x6f12,0x0115,2},{0x6f12,0x0108,2},{0x6f12,0x00c5,2},{0x6f12,0x0012,2},{0x6f12,0x0012,2},{0x6f12,0x0012,2},
++	{0x6f12,0x0012,2},{0x602a,0x0fea,2},{0x6f12,0x0284,2},{0x6f12,0x0263,2},{0x6f12,0x01d7,2},{0x6f12,0x00f7,2},
++	{0x6f12,0x0072,2},{0x6f12,0x006f,2},{0x6f12,0x006f,2},{0x602a,0x1008,2},{0x6f12,0x00fa,2},{0x6f12,0x0075,2},
++	{0x6f12,0x0072,2},{0x6f12,0x0072,2},{0x6f12,0x019a,2},{0x6f12,0x0111,2},{0x6f12,0x0104,2},{0x6f12,0x00c1,2},
++	{0x6f12,0x019d,2},{0x6f12,0x0114,2},{0x6f12,0x0107,2},{0x6f12,0x00c4,2},{0x602a,0x1022,2},{0x6f12,0x027f,2},
++	{0x6f12,0x025e,2},{0x6f12,0x01d2,2},{0x602a,0x102a,2},{0x6f12,0x0282,2},{0x6f12,0x0261,2},{0x6f12,0x01d5,2},
++	{0x6f12,0x019a,2},{0x6f12,0x0111,2},{0x6f12,0x0104,2},{0x6f12,0x00c1,2},{0x6f12,0x0012,2},{0x6f12,0x0012,2},
++	{0x6f12,0x0012,2},{0x6f12,0x0012,2},{0x6f12,0x019f,2},{0x6f12,0x0116,2},{0x6f12,0x0109,2},{0x6f12,0x00c6,2},
++	{0x602a,0x104c,2},{0x6f12,0x0002,2},{0x602a,0x1054,2},{0x6f12,0x01ec,2},{0x602a,0x1058,2},{0x6f12,0x0013,2},
++	{0x6f12,0x0013,2},{0x6f12,0x0013,2},{0x6f12,0x0013,2},{0x602a,0x1062,2},{0x6f12,0x0280,2},{0x6f12,0x025f,2},
++	{0x6f12,0x01d3,2},{0x602a,0x1098,2},{0x6f12,0x01bc,2},{0x6f12,0x0133,2},{0x6f12,0x0126,2},{0x6f12,0x00e3,2},
++	{0x6f12,0x01c6,2},{0x6f12,0x013d,2},{0x6f12,0x0130,2},{0x6f12,0x00ed,2},{0x602a,0x10d8,2},{0x6f12,0x019b,2},
++	{0x6f12,0x0112,2},{0x6f12,0x0105,2},{0x6f12,0x00c2,2},{0x6f12,0x01ad,2},{0x6f12,0x0124,2},{0x6f12,0x0117,2},
++	{0x6f12,0x00d4,2},{0x602a,0x1118,2},{0x6f12,0x01d3,2},{0x6f12,0x014a,2},{0x6f12,0x013d,2},{0x6f12,0x00f5,2},
++	{0x602a,0x115a,2},{0x6f12,0x027f,2},{0x6f12,0x025e,2},{0x6f12,0x01d2,2},{0x602a,0x1198,2},{0x6f12,0x01a0,2},
++	{0x6f12,0x0117,2},{0x6f12,0x010a,2},{0x6f12,0x00c7,2},{0x6f12,0x01b2,2},{0x6f12,0x0129,2},{0x6f12,0x011c,2},
++	{0x6f12,0x00d9,2},{0x602a,0x11b8,2},{0x6f12,0x0014,2},{0x6f12,0x0014,2},{0x6f12,0x0014,2},{0x6f12,0x0014,2},
++	{0x6f12,0x0198,2},{0x6f12,0x010f,2},{0x6f12,0x0102,2},{0x6f12,0x00bf,2},{0x6f12,0x0275,2},{0x6f12,0x01ec,2},
++	{0x6f12,0x01e9,2},{0x6f12,0x0142,2},{0x6f12,0x02c1,2},{0x6f12,0x0258,2},{0x6f12,0x0214,2},{0x6f12,0x018a,2},
++	{0x602a,0x1258,2},{0x6f12,0x000b,2},{0x6f12,0x000b,2},{0x6f12,0x000b,2},{0x6f12,0x000b,2},{0x6004,0x0001,2},
++	{0x602a,0x1268,2},{0x6f12,0x0009,2},{0x6f12,0x0009,2},{0x6f12,0x0009,2},{0x6f12,0x00c1,2},{0x6f12,0x0013,2},
++	{0x6f12,0x0013,2},{0x6f12,0x0013,2},{0x6f12,0x00cb,2},{0x6f12,0x01b5,2},{0x6f12,0x01b5,2},{0x6f12,0x0107,2},
++	{0x6f12,0x00d5,2},{0x6f12,0x01bf,2},{0x6f12,0x01bf,2},{0x6f12,0x0111,2},{0x6f12,0x00df,2},{0x6f12,0x01c9,2},
++	{0x6f12,0x01c9,2},{0x6f12,0x011b,2},{0x6f12,0x00e9,2},{0x6f12,0x01d3,2},{0x6f12,0x01d3,2},{0x6f12,0x0125,2},
++	{0x6f12,0x00f3,2},{0x6f12,0x01dd,2},{0x6f12,0x01dd,2},{0x6f12,0x012f,2},{0x6f12,0x00fd,2},{0x6f12,0x01e7,2},
++	{0x6f12,0x01e7,2},{0x6f12,0x0139,2},{0x6f12,0x0107,2},{0x6f12,0x01f1,2},{0x6f12,0x01f1,2},{0x6f12,0x0143,2},
++	{0x6f12,0x0111,2},{0x6f12,0x01fb,2},{0x6f12,0x01fb,2},{0x6f12,0x014d,2},{0x6f12,0x011b,2},{0x6f12,0x0205,2},
++	{0x6f12,0x0205,2},{0x6f12,0x0157,2},{0x6f12,0x0125,2},{0x6f12,0x020f,2},{0x6f12,0x020f,2},{0x6f12,0x0161,2},
++	{0x6f12,0x012f,2},{0x6f12,0x0219,2},{0x6f12,0x0219,2},{0x6f12,0x016b,2},{0x6f12,0x0139,2},{0x6f12,0x0223,2},
++	{0x6f12,0x0223,2},{0x6004,0x0000,2},{0x602a,0x12d6,2},{0x6f12,0x0143,2},{0x6f12,0x022d,2},{0x6f12,0x022d,2},
++	{0x6004,0x0001,2},{0x602a,0x12de,2},{0x6f12,0x014d,2},{0x6f12,0x0237,2},{0x6f12,0x0237,2},{0x6f12,0x0189,2},
++	{0x6f12,0x0157,2},{0x6f12,0x0241,2},{0x6f12,0x0241,2},{0x6f12,0x0193,2},{0x6f12,0x0161,2},{0x6f12,0x024b,2},
++	{0x6f12,0x024b,2},{0x6f12,0x019d,2},{0x6f12,0x016b,2},{0x6f12,0x0255,2},{0x6f12,0x0255,2},{0x6f12,0x01a7,2},
++	{0x6f12,0x0175,2},{0x6f12,0x025f,2},{0x6f12,0x025f,2},{0x6f12,0x01b1,2},{0x6f12,0x017f,2},{0x6f12,0x0269,2},
++	{0x6f12,0x0269,2},{0x6f12,0x01bb,2},{0x6f12,0x0189,2},{0x6f12,0x0273,2},{0x6f12,0x0273,2},{0x6f12,0x01c5,2},
++	{0x6f12,0x0193,2},{0x6f12,0x027d,2},{0x6f12,0x027d,2},{0x6f12,0x01cf,2},{0x6f12,0x019d,2},{0x6f12,0x0287,2},
++	{0x6f12,0x0287,2},{0x6f12,0x01d9,2},{0x6f12,0x01a7,2},{0x6f12,0x0291,2},{0x6f12,0x0291,2},{0x6f12,0x0215,2},
++	{0x6f12,0x01b1,2},{0x6f12,0x029b,2},{0x6f12,0x029b,2},{0x6f12,0x0251,2},{0x6f12,0x01bb,2},{0x6f12,0x01b0,2},
++	{0x6f12,0x01b0,2},{0x6f12,0x0102,2},{0x6f12,0x00d0,2},{0x6f12,0x01c4,2},{0x6f12,0x01c4,2},{0x6f12,0x0116,2},
++	{0x6f12,0x00e4,2},{0x6f12,0x01d8,2},{0x6f12,0x01d8,2},{0x6f12,0x012a,2},{0x6f12,0x00f8,2},{0x6f12,0x01ec,2},
++	{0x6f12,0x01ec,2},{0x6f12,0x013e,2},{0x6f12,0x010c,2},{0x6f12,0x0200,2},{0x6f12,0x0200,2},{0x6f12,0x0152,2},
++	{0x6f12,0x0120,2},{0x6f12,0x0214,2},{0x6f12,0x0214,2},{0x6f12,0x0166,2},{0x6f12,0x0134,2},{0x6f12,0x0228,2},
++	{0x6f12,0x0228,2},{0x6004,0x0000,2},{0x602a,0x136e,2},{0x6f12,0x0148,2},{0x6f12,0x023c,2},{0x6f12,0x023c,2},
++	{0x6f12,0x018e,2},{0x6f12,0x015c,2},{0x6f12,0x0250,2},{0x6f12,0x0250,2},{0x6f12,0x01a2,2},{0x6f12,0x0170,2},
++	{0x6f12,0x0264,2},{0x6f12,0x0264,2},{0x6f12,0x01b6,2},{0x6f12,0x0184,2},{0x6f12,0x0278,2},{0x6f12,0x0278,2},
++	{0x6f12,0x01ca,2},{0x6f12,0x0198,2},{0x6f12,0x028c,2},{0x6f12,0x028c,2},{0x6f12,0x01de,2},{0x6f12,0x01ac,2},
++	{0x6f12,0x02a0,2},{0x6f12,0x02a0,2},{0x6f12,0x0256,2},{0x6f12,0x01c0,2},{0x602a,0x14bc,2},{0x6f12,0x0094,2},
++	{0x6f12,0x0105,2},{0x6f12,0x0024,2},{0x6f12,0x0012,2},{0x6f12,0x0024,2},{0x6f12,0x0012,2},{0x602a,0x14d0,2},
++	{0x6f12,0x019a,2},{0x6f12,0x0111,2},{0x6f12,0x0104,2},{0x6f12,0x00c1,2},{0x6f12,0x0087,2},{0x6f12,0x0065,2},
++	{0x6f12,0x0079,2},{0x6f12,0x0102,2},{0x602a,0x14e2,2},{0x6f12,0x028b,2},{0x6f12,0x0268,2},{0x6f12,0x01d9,2},
++	{0x6f12,0x001a,2},{0x6f12,0x001a,2},{0x6f12,0x001a,2},{0x6f12,0x001a,2},{0x602a,0x14b8,2},{0x6f12,0x00be,2},
++	{0x602a,0x1508,2},{0x6f12,0x0603,2},{0x602a,0x1550,2},{0x6f12,0x0306,2},{0x6f12,0x0606,2},{0x6f12,0x0606,2},
++	{0x6f12,0x0603,2},{0x602a,0x15de,2},{0x6f12,0x0107,2},{0x3064,0x0020,2},{0x6028,0x2000,2},{0x602a,0x0b4a,2},
++	{0x6f12,0x0018,2},{0x0110,0x1002,2},{0x0114,0x0300,2},{0x0380,0x0001,2},{0x0384,0x0001,2},{0x0400,0x0000,2},
++	{0x0404,0x0010,2},{0x0302,0x0001,2},{0x0312,0x0000,2},{0x030e,0x0004,2},{0x030a,0x0001,2},{0x0308,0x0008,2},
++	{0x30c0,0x0001,2},{0x6028,0x2000,2},{0x602a,0x2800,2},{0x6f12,0x0245,2},{0x6f12,0x0105,2},{0x602a,0x2816,2},
++	{0x6f12,0x0000,2},{0x6f12,0x0180,2},{0x602a,0x2824,2},{0x6f12,0x0000,2},{0x602a,0x2814,2},{0x6f12,0x0100,2},
++	{0x602a,0x0998,2},{0x6f12,0x0100,2},{0x602a,0x55be,2},{0x6f12,0x0000,2},{0x6f12,0x0000,2},{0x30c6,0x0100,2},
++	{0x30ca,0x0300,2},{0x30c8,0x05dc,2},{0x6028,0x2000,2},{0x602a,0x51d0,2},{0x6f12,0x0100,2},{0x602a,0x51e0,2},
++	{0x6f12,0x0100,2},{0x602a,0x51f0,2},{0x6f12,0x0100,2},{0x0b04,0x0101,2},{0x3094,0x2800,2},{0x3096,0x5400,2},
++	{0x6028,0x2000,2},{0x602a,0x0a80,2},{0x6f12,0x0100,2},{0x602a,0x51d2,2},{0x6f12,0x0000,2},{0x602a,0x51e2,2},
++	{0x6f12,0x0800,2},{0x602a,0x51f2,2},{0x6f12,0x1000,2},{0x602a,0x0a50,2},{0x6f12,0x2100,2},{0x602a,0x5150,2},
++	{0x6f12,0x0100,2},{0x602a,0x8c76,2},{0x6f12,0x0189,2},{0x6f12,0xffff,2},{0x602a,0x51d8,2},{0x6f12,0x0032,2},
++	{0x602a,0x51e8,2},{0x6f12,0x0032,2},{0x602a,0x51f8,2},{0x6f12,0x0032,2},{0x602a,0x5688,2},{0x6f12,0x0001,2},
++	{0x6f12,0x0101,2},{0x6f12,0x010a,2},{0x6f12,0x0132,2},{0x6f12,0x0259,2},{0x6f12,0x0075,2},{0x6f12,0x03ff,2},
++	{0x602a,0x56a4,2},{0x6f12,0x001f,2},{0x6f12,0x002d,2},{0x6f12,0x001f,2},{0x6f12,0x001f,2},{0x6f12,0x002d,2},
++	{0x6f12,0x001f,2},{0x602a,0x56b2,2},{0x6f12,0x002d,2},{0x602a,0x56b8,2},{0x6f12,0x002d,2},{0x602a,0x56bc,2},
++	{0x6f12,0x07ff,2},{0x6f12,0x0fff,2},{0x6f12,0x07ff,2},{0x6f12,0x07ff,2},{0x6f12,0x0fff,2},{0x6f12,0x07ff,2},
++	{0x602a,0x56cc,2},{0x6f12,0x0001,2},{0x6f12,0x0101,2},{0x6f12,0x010a,2},{0x6f12,0x0132,2},{0x6f12,0x0259,2},
++	{0x6f12,0x0075,2},{0x6f12,0x03ff,2},{0x602a,0x56e8,2},{0x6f12,0x001f,2},{0x6f12,0x002d,2},{0x6f12,0x001f,2},
++	{0x6f12,0x001f,2},{0x6f12,0x002d,2},{0x6f12,0x001f,2},{0x602a,0x56f6,2},{0x6f12,0x002d,2},{0x602a,0x56fc,2},
++	{0x6f12,0x002d,2},{0x602a,0x5700,2},{0x6f12,0x07ff,2},{0x6f12,0x0fff,2},{0x6f12,0x07ff,2},{0x6f12,0x07ff,2},
++	{0x6f12,0x0fff,2},{0x6f12,0x07ff,2},{0x602a,0x0af4,2},{0x6f12,0x0003,2},{0x6214,0x79f0,2},{0x6218,0x79f0,2},
++};
++/* 201 entries */
++static const struct rear_reg s5k2l2_2016x1512[] = {
++	{0xfcfc,0x4000,2},{0x6028,0x2000,2},{0x602a,0x0aa0,2},{0x6f12,0x0000,2},{0x6f12,0x0000,2},{0x6214,0x7970,2},
++	{0x6218,0x7150,2},{0x602a,0x2a98,2},{0x6f12,0x0000,2},{0x602a,0x0b02,2},{0x6f12,0x0180,2},{0x602a,0x09a2,2},
++	{0x6f12,0x003f,2},{0x602a,0x09a6,2},{0x6f12,0x003f,2},{0x602a,0x09aa,2},{0x6f12,0x07ff,2},{0x6f12,0x07ff,2},
++	{0x602a,0x09b0,2},{0x6f12,0x0009,2},{0x6f12,0x0012,2},{0x6f12,0xf482,2},{0x6f12,0x0009,2},{0x6f12,0x0012,2},
++	{0x6f12,0xf484,2},{0x602a,0x8c7a,2},{0x6f12,0x0001,2},{0x602a,0x1666,2},{0x6f12,0x044c,2},{0x602a,0x16b6,2},
++	{0x6f12,0x12af,2},{0x6f12,0x0328,2},{0x602a,0x1688,2},{0x6f12,0x0080,2},{0x602a,0x16aa,2},{0x6f12,0x2608,2},
++	{0x602a,0x16ae,2},{0x6f12,0x2608,2},{0x602a,0x1620,2},{0x6f12,0x0408,2},{0x602a,0x1628,2},{0x6f12,0x0408,2},
++	{0x602a,0x168c,2},{0x6f12,0x0028,2},{0x602a,0x1694,2},{0x6f12,0x0c28,2},{0x6f12,0x0c28,2},{0x6f12,0x0c20,2},
++	{0x6f12,0x0c20,2},{0x602a,0x15f4,2},{0x6f12,0x0104,2},{0x602a,0x0bc8,2},{0x6f12,0x06e0,2},{0x602a,0x16be,2},
++	{0x6f12,0x0800,2},{0x6f12,0x0100,2},{0x602a,0x0a12,2},{0x6f12,0x0690,2},{0x6f12,0x06e0,2},{0x6f12,0x06de,2},
++	{0x602a,0x0b16,2},{0x6f12,0x0100,2},{0x602a,0x15fe,2},{0x6f12,0x0000,2},{0x602a,0x0c12,2},{0x6f12,0x0b30,2},
++	{0x6f12,0x0267,2},{0x602a,0x0d6a,2},{0x6f12,0x0b30,2},{0x6f12,0x0267,2},{0x602a,0x0d8a,2},{0x6f12,0x0b30,2},
++	{0x6f12,0x0267,2},{0x602a,0x0d9a,2},{0x6f12,0x0b30,2},{0x6f12,0x0267,2},{0x602a,0x14ba,2},{0x6f12,0x0096,2},
++	{0x602a,0x0c10,2},{0x6f12,0x0361,2},{0x602a,0x0cc8,2},{0x6f12,0x0355,2},{0x602a,0x0cd8,2},{0x6f12,0x0353,2},
++	{0x602a,0x0d68,2},{0x6f12,0x0361,2},{0x602a,0x0d88,2},{0x6f12,0x0361,2},{0x602a,0x0d98,2},{0x6f12,0x0361,2},
++	{0x602a,0x0da8,2},{0x6f12,0x0355,2},{0x602a,0x0db8,2},{0x6f12,0x0355,2},{0x602a,0x0dd8,2},{0x6f12,0x0351,2},
++	{0x602a,0x0e78,2},{0x6f12,0x0353,2},{0x602a,0x0f10,2},{0x6f12,0x030e,2},{0x602a,0x0f18,2},{0x6f12,0x0324,2},
++	{0x602a,0x0f20,2},{0x6f12,0x0326,2},{0x602a,0x0f28,2},{0x6f12,0x033c,2},{0x602a,0x0f30,2},{0x6f12,0x033e,2},
++	{0x602a,0x0f38,2},{0x6f12,0x0354,2},{0x602a,0x0fe8,2},{0x6f12,0x0357,2},{0x602a,0x1020,2},{0x6f12,0x0352,2},
++	{0x602a,0x1028,2},{0x6f12,0x0355,2},{0x602a,0x1060,2},{0x6f12,0x0353,2},{0x602a,0x1158,2},{0x6f12,0x0352,2},
++	{0x602a,0x14e0,2},{0x6f12,0x0362,2},{0x602a,0x15dc,2},{0x6f12,0x0001,2},{0x602a,0x0aec,2},{0x6f12,0x0208,2},
++	{0x602a,0x0a94,2},{0x6f12,0x1000,2},{0x602a,0x0ae4,2},{0x6f12,0x0fe8,2},{0x602a,0x29d6,2},{0x6f12,0x0fe8,2},
++	{0x602a,0x29e0,2},{0x6f12,0x0fe8,2},{0x602a,0x2956,2},{0x6f12,0x0fe8,2},{0x602a,0x2996,2},{0x6f12,0x0fe8,2},
++	{0x602a,0x2960,2},{0x6f12,0x0fe8,2},{0x602a,0x29a0,2},{0x6f12,0x0fe8,2},{0x602a,0x0ae6,2},{0x6f12,0x0be0,2},
++	{0x602a,0x29d8,2},{0x6f12,0x0be0,2},{0x602a,0x29e2,2},{0x6f12,0x0be0,2},{0x602a,0x2958,2},{0x6f12,0x0be0,2},
++	{0x602a,0x2998,2},{0x6f12,0x0be0,2},{0x602a,0x2962,2},{0x6f12,0x0be0,2},{0x602a,0x29a2,2},{0x6f12,0x0be0,2},
++	{0x0408,0x0009,2},{0x040a,0x0003,2},{0x0344,0x0000,2},{0x0346,0x0000,2},{0x0348,0x1fcf,2},{0x034a,0x0bd7,2},
++	{0x034c,0x07e0,2},{0x034e,0x05e8,2},{0x0382,0x0003,2},{0x0386,0x0003,2},{0x0900,0x0242,2},{0x3060,0x0100,2},
++	{0x0304,0x0006,2},{0x030c,0x0001,2},{0x0306,0x01bb,2},{0x0300,0x0004,2},{0x0310,0x00a8,2},{0x0342,0x4f00,2},
++	{0x0340,0x062b,2},{0x30a2,0x0000,2},{0x30a4,0x0000,2},{0x021e,0x0000,2},{0x3098,0x0100,2},{0x309a,0x0002,2},
++	{0x30bc,0x0031,2},{0x6028,0x2000,2},{0x602a,0x0b62,2},{0x6f12,0x00d0,2},{0x30ac,0x0000,2},{0x30aa,0x0000,2},
++	{0x6028,0x2000,2},{0x602a,0x5840,2},{0x6f12,0x0008,2},{0x602a,0x8c74,2},{0x6f12,0x0400,2},{0xf466,0x000e,2},
++	{0xf468,0x000f,2},{0xf41e,0x2100,2},{0xf488,0x0008,2},{0xf414,0x0007,2},{0xf416,0x0004,2},{0x6b36,0x5200,2},
++	{0x6b38,0x0000,2},{0x6214,0x79f0,2},{0x6218,0x79f0,2},
++};
++/* 201 entries */
++static const struct rear_reg s5k2l2_8064x3024[] = {
++	{0xfcfc,0x4000,2},{0x6028,0x2000,2},{0x602a,0x0aa0,2},{0x6f12,0x0000,2},{0x6f12,0x0000,2},{0x6214,0x7970,2},
++	{0x6218,0x7150,2},{0x602a,0x2a98,2},{0x6f12,0x0001,2},{0x602a,0x0b02,2},{0x6f12,0x0100,2},{0x602a,0x09a2,2},
++	{0x6f12,0x007f,2},{0x602a,0x09a6,2},{0x6f12,0x007f,2},{0x602a,0x09aa,2},{0x6f12,0x1e7f,2},{0x6f12,0x1e7f,2},
++	{0x602a,0x09b0,2},{0x6f12,0x0000,2},{0x6f12,0x0000,2},{0x6f12,0x0000,2},{0x6f12,0x0000,2},{0x6f12,0x0000,2},
++	{0x6f12,0x0000,2},{0x602a,0x8c7a,2},{0x6f12,0x0001,2},{0x602a,0x1666,2},{0x6f12,0x054c,2},{0x602a,0x16b6,2},
++	{0x6f12,0x122f,2},{0x6f12,0x4328,2},{0x602a,0x1688,2},{0x6f12,0x00a2,2},{0x602a,0x16aa,2},{0x6f12,0x2608,2},
++	{0x602a,0x16ae,2},{0x6f12,0x2608,2},{0x602a,0x1620,2},{0x6f12,0x0408,2},{0x602a,0x1628,2},{0x6f12,0x0408,2},
++	{0x602a,0x168c,2},{0x6f12,0x0028,2},{0x602a,0x1694,2},{0x6f12,0x0c28,2},{0x6f12,0x0c28,2},{0x6f12,0x0c20,2},
++	{0x6f12,0x0c20,2},{0x602a,0x15f4,2},{0x6f12,0x0004,2},{0x602a,0x0bc8,2},{0x6f12,0x06e0,2},{0x602a,0x16be,2},
++	{0x6f12,0x06c0,2},{0x6f12,0x0101,2},{0x602a,0x0a12,2},{0x6f12,0x0690,2},{0x6f12,0x06e0,2},{0x6f12,0x06de,2},
++	{0x602a,0x0b16,2},{0x6f12,0x0200,2},{0x602a,0x15fe,2},{0x6f12,0x0001,2},{0x602a,0x0c12,2},{0x6f12,0x028a,2},
++	{0x6f12,0x0267,2},{0x602a,0x0d6a,2},{0x6f12,0x028a,2},{0x6f12,0x0267,2},{0x602a,0x0d8a,2},{0x6f12,0x028a,2},
++	{0x6f12,0x0267,2},{0x602a,0x0d9a,2},{0x6f12,0x028a,2},{0x6f12,0x0267,2},{0x602a,0x14ba,2},{0x6f12,0x0096,2},
++	{0x602a,0x0c10,2},{0x6f12,0x0361,2},{0x602a,0x0cc8,2},{0x6f12,0x0355,2},{0x602a,0x0cd8,2},{0x6f12,0x0353,2},
++	{0x602a,0x0d68,2},{0x6f12,0x0361,2},{0x602a,0x0d88,2},{0x6f12,0x0361,2},{0x602a,0x0d98,2},{0x6f12,0x0361,2},
++	{0x602a,0x0da8,2},{0x6f12,0x0355,2},{0x602a,0x0db8,2},{0x6f12,0x0355,2},{0x602a,0x0dd8,2},{0x6f12,0x0351,2},
++	{0x602a,0x0e78,2},{0x6f12,0x0353,2},{0x602a,0x0f10,2},{0x6f12,0x030e,2},{0x602a,0x0f18,2},{0x6f12,0x0324,2},
++	{0x602a,0x0f20,2},{0x6f12,0x0326,2},{0x602a,0x0f28,2},{0x6f12,0x033c,2},{0x602a,0x0f30,2},{0x6f12,0x033e,2},
++	{0x602a,0x0f38,2},{0x6f12,0x0354,2},{0x602a,0x0fe8,2},{0x6f12,0x0357,2},{0x602a,0x1020,2},{0x6f12,0x0352,2},
++	{0x602a,0x1028,2},{0x6f12,0x0355,2},{0x602a,0x1060,2},{0x6f12,0x0353,2},{0x602a,0x1158,2},{0x6f12,0x0352,2},
++	{0x602a,0x14e0,2},{0x6f12,0x0362,2},{0x602a,0x15dc,2},{0x6f12,0x0001,2},{0x602a,0x0aec,2},{0x6f12,0x0207,2},
++	{0x602a,0x0a94,2},{0x6f12,0x2000,2},{0x602a,0x0ae4,2},{0x6f12,0x0fe8,2},{0x602a,0x29d6,2},{0x6f12,0x0fe8,2},
++	{0x602a,0x29e0,2},{0x6f12,0x0fe8,2},{0x602a,0x2956,2},{0x6f12,0x0fe8,2},{0x602a,0x2996,2},{0x6f12,0x0fe8,2},
++	{0x602a,0x2960,2},{0x6f12,0x0fe8,2},{0x602a,0x29a0,2},{0x6f12,0x0fe8,2},{0x602a,0x0ae6,2},{0x6f12,0x0be8,2},
++	{0x602a,0x29d8,2},{0x6f12,0x0be8,2},{0x602a,0x29e2,2},{0x6f12,0x0be8,2},{0x602a,0x2958,2},{0x6f12,0x0be8,2},
++	{0x602a,0x2998,2},{0x6f12,0x0be8,2},{0x602a,0x2962,2},{0x6f12,0x0be8,2},{0x602a,0x29a2,2},{0x6f12,0x0be8,2},
++	{0x0408,0x0026,2},{0x040a,0x0009,2},{0x0344,0x0000,2},{0x0346,0x0004,2},{0x0348,0x1fc7,2},{0x034a,0x0bdf,2},
++	{0x034c,0x1f80,2},{0x034e,0x0bd0,2},{0x0382,0x0001,2},{0x0386,0x0001,2},{0x0900,0x0011,2},{0x3060,0x0100,2},
++	{0x0304,0x0006,2},{0x030c,0x0001,2},{0x0306,0x01bb,2},{0x0300,0x0004,2},{0x0310,0x0139,2},{0x0342,0x27b0,2},
++	{0x0340,0x0c4d,2},{0x30a2,0x0000,2},{0x30a4,0x0000,2},{0x021e,0x0100,2},{0x3098,0x0400,2},{0x309a,0x0002,2},
++	{0x30bc,0x0031,2},{0x6028,0x2000,2},{0x602a,0x0b62,2},{0x6f12,0x0102,2},{0x30ac,0x0000,2},{0x30aa,0x0000,2},
++	{0x6028,0x2000,2},{0x602a,0x5840,2},{0x6f12,0x0008,2},{0x602a,0x8c74,2},{0x6f12,0x0000,2},{0xf466,0x000e,2},
++	{0xf468,0x000f,2},{0xf41e,0x0180,2},{0xf488,0x0008,2},{0xf414,0x0007,2},{0xf416,0x0004,2},{0x6b36,0x5200,2},
++	{0x6b38,0x0000,2},{0x6214,0x79f0,2},{0x6218,0x79f0,2},
++};
++/* 476 entries */
++static const struct rear_reg imx333_global[] = {
++	{0x0136,0x001a,1},{0x0137,0x0000,1},{0x307d,0x0001,1},{0x30f2,0x0001,1},{0x5812,0x0008,1},{0x58d1,0x000e,1},
++	{0x58e9,0x000e,1},{0x58fc,0x0014,1},{0x58ff,0x000e,1},{0x5a78,0x0002,1},{0x5a79,0x00ef,1},{0x5e2a,0x0004,1},
++	{0x5e2b,0x0001,1},{0x5e6c,0x0000,1},{0x5f20,0x0001,1},{0x5ff0,0x0000,1},{0x5ff1,0x00fe,1},{0x5ff3,0x0052,1},
++	{0x72f1,0x00eb,1},{0x72f3,0x00eb,1},{0x72fb,0x002c,1},{0x737e,0x0002,1},{0x737f,0x0030,1},{0x7383,0x0002,1},
++	{0x7384,0x0000,1},{0x74cd,0x0055,1},{0x74d3,0x0052,1},{0x74da,0x0000,1},{0x74db,0x00fe,1},{0x7912,0x0000,1},
++	{0x7919,0x0000,1},{0x7922,0x0001,1},{0x7927,0x0000,1},{0x7932,0x0001,1},{0x7937,0x0001,1},{0x7937,0x0001,1},
++	{0x793d,0x000a,1},{0x8114,0x0008,1},{0x8115,0x00dc,1},{0x8116,0x000f,1},{0x8117,0x00c0,1},{0x8124,0x0002,1},
++	{0x8125,0x0036,1},{0x8126,0x000f,1},{0x8127,0x00c0,1},{0x817c,0x00ff,1},{0x817d,0x0080,1},{0x9333,0x0002,1},
++	{0x9334,0x0003,1},{0x9335,0x0004,1},{0x9346,0x00a5,1},{0x9347,0x0096,1},{0x9348,0x0096,1},{0x934a,0x0091,1},
++	{0x934b,0x008c,1},{0x934c,0x0082,1},{0x9352,0x00aa,1},{0x9353,0x00aa,1},{0x9354,0x00aa,1},{0x9601,0x00d2,1},
++	{0x9602,0x0001,1},{0x9603,0x0057,1},{0x9604,0x000c,1},{0x9605,0x0090,1},{0x9606,0x0022,1},{0x9608,0x0023,1},
++	{0x9609,0x0064,1},{0x960a,0x005a,1},{0x960b,0x002c,1},{0x960c,0x0001,1},{0x960d,0x00a4,1},{0x960e,0x0001,1},
++	{0x960f,0x0090,1},{0x9610,0x000a,1},{0x9611,0x000a,1},{0x9612,0x0003,1},{0x9613,0x0061,1},{0x9614,0x0011,1},
++	{0x9615,0x0003,1},{0x9616,0x0002,1},{0x9617,0x0004,1},{0x9618,0x000a,1},{0x9619,0x0001,1},{0x961a,0x0004,1},
++	{0x961b,0x0001,1},{0x9620,0x000f,1},{0x9621,0x00bf,1},{0x9622,0x000b,1},{0x9623,0x00cf,1},{0x9624,0x001f,1},
++	{0x9625,0x0080,1},{0x9626,0x000b,1},{0x9627,0x00d0,1},{0x9628,0x0001,1},{0x9629,0x0001,1},{0x962a,0x0001,1},
++	{0x962b,0x0001,1},{0x9630,0x000f,1},{0x9631,0x00c0,1},{0x9632,0x000b,1},{0x9633,0x00d0,1},{0x9635,0x0011,1},
++	{0x9636,0x0001,1},{0x9637,0x0001,1},{0x9639,0x0001,1},{0x963b,0x0002,1},{0x963c,0x0002,1},{0x963f,0x0000,1},
++	{0x9640,0x0000,1},{0x9641,0x0000,1},{0x9642,0x0000,1},{0x9643,0x0001,1},{0x9644,0x0001,1},{0x9647,0x0042,1},
++	{0x9648,0x0003,1},{0x9649,0x00fb,1},{0x964a,0x00fd,1},{0x964b,0x0001,1},{0x964c,0x0002,1},{0x964d,0x0000,1},
++	{0x964e,0x0001,1},{0x964f,0x00fd,1},{0x9650,0x0004,1},{0x9651,0x000e,1},{0x9652,0x0002,1},{0x9653,0x0008,1},
++	{0x9654,0x0008,1},{0x9655,0x0000,1},{0x9656,0x0002,1},{0x9657,0x0000,1},{0x9659,0x00d2,1},{0x965a,0x0001,1},
++	{0x965b,0x0057,1},{0x965c,0x0009,1},{0x965d,0x0054,1},{0x965e,0x002d,1},{0x965f,0x0098,1},{0x9660,0x0023,1},
++	{0x9661,0x0064,1},{0x9662,0x005a,1},{0x9663,0x002c,1},{0x9664,0x0002,1},{0x9665,0x001c,1},{0x9666,0x0001,1},
++	{0x9667,0x0054,1},{0x9668,0x000a,1},{0x9669,0x000a,1},{0x966a,0x0003,1},{0x966b,0x0061,1},{0x966c,0x0011,1},
++	{0x966d,0x0003,1},{0x966e,0x0002,1},{0x966f,0x0004,1},{0x9670,0x000a,1},{0x9671,0x0001,1},{0x9672,0x0004,1},
++	{0x9673,0x0001,1},{0x9676,0x0001,1},{0x9677,0x0078,1},{0x9678,0x000f,1},{0x9679,0x00bf,1},{0x967a,0x000a,1},
++	{0x967b,0x0057,1},{0x967c,0x001f,1},{0x967d,0x0080,1},{0x967e,0x0008,1},{0x967f,0x00dc,1},{0x9680,0x0001,1},
++	{0x9681,0x0001,1},{0x9682,0x0001,1},{0x9683,0x0001,1},{0x9688,0x000f,1},{0x9689,0x00c0,1},{0x968a,0x0008,1},
++	{0x968b,0x00e0,1},{0x968d,0x0011,1},{0x968e,0x0001,1},{0x968f,0x0001,1},{0x9691,0x0001,1},{0x9693,0x0002,1},
++	{0x9694,0x0002,1},{0x9697,0x0000,1},{0x9698,0x0000,1},{0x969a,0x0000,1},{0x969b,0x0001,1},{0x969c,0x0001,1},
++	{0x969f,0x0042,1},{0x96a0,0x0003,1},{0x96a1,0x00fb,1},{0x96a2,0x00fd,1},{0x96a3,0x0001,1},{0x96a4,0x0002,1},
++	{0x96a5,0x0000,1},{0x96a6,0x0001,1},{0x96a7,0x00fd,1},{0x96a8,0x0004,1},{0x96a9,0x000e,1},{0x96aa,0x0002,1},
++	{0x96ab,0x0008,1},{0x96ac,0x0008,1},{0x96ad,0x0000,1},{0x96ae,0x0002,1},{0x96af,0x0000,1},{0x9701,0x00d2,1},
++	{0x9702,0x0001,1},{0x9703,0x0057,1},{0x9704,0x0003,1},{0x9705,0x00d8,1},{0x9706,0x001b,1},{0x9707,0x00b0,1},
++	{0x9708,0x0023,1},{0x9709,0x0064,1},{0x970a,0x005a,1},{0x970b,0x002c,1},{0x970c,0x0003,1},{0x970d,0x0020,1},
++	{0x970e,0x0002,1},{0x970f,0x0058,1},{0x9710,0x000a,1},{0x9711,0x000a,1},{0x9712,0x0003,1},{0x9714,0x0011,1},
++	{0x9715,0x0003,1},{0x9716,0x0002,1},{0x9717,0x0004,1},{0x9718,0x000a,1},{0x9719,0x0001,1},{0x971a,0x0004,1},
++	{0x971b,0x0001,1},{0x9720,0x000f,1},{0x9721,0x00bf,1},{0x9722,0x000b,1},{0x9723,0x00cf,1},{0x9724,0x0003,1},
++	{0x9725,0x00f0,1},{0x9726,0x0002,1},{0x9727,0x00f4,1},{0x9728,0x0001,1},{0x9729,0x0001,1},{0x972a,0x0001,1},
++	{0x972b,0x0003,1},{0x9730,0x0003,1},{0x9731,0x00f0,1},{0x9732,0x0002,1},{0x9733,0x00f4,1},{0x9734,0x0001,1},
++	{0x9735,0x0042,1},{0x9736,0x0001,1},{0x9737,0x0001,1},{0x9739,0x0001,1},{0x973b,0x0002,1},{0x973c,0x0002,1},
++	{0x973f,0x0000,1},{0x9740,0x0000,1},{0x9741,0x0000,1},{0x9742,0x0000,1},{0x9743,0x0002,1},{0x9744,0x0001,1},
++	{0x9747,0x00dc,1},{0x9748,0x0003,1},{0x9749,0x00fb,1},{0x974a,0x00fd,1},{0x974b,0x0001,1},{0x974c,0x0002,1},
++	{0x974d,0x0000,1},{0x974e,0x0001,1},{0x974f,0x00fd,1},{0x9750,0x0004,1},{0x9751,0x000e,1},{0x9752,0x0002,1},
++	{0x9753,0x0008,1},{0x9754,0x0008,1},{0x9755,0x0000,1},{0x9756,0x0002,1},{0x9757,0x0000,1},{0x9759,0x00d2,1},
++	{0x975a,0x0001,1},{0x975b,0x0057,1},{0x975c,0x0009,1},{0x975d,0x004c,1},{0x975e,0x0016,1},{0x975f,0x00f8,1},
++	{0x9760,0x0001,1},{0x9761,0x002b,1},{0x9762,0x0055,1},{0x9763,0x0018,1},{0x9764,0x0000,1},{0x9765,0x0014,1},
++	{0x9766,0x0001,1},{0x9767,0x00c2,1},{0x9768,0x000a,1},{0x9769,0x000a,1},{0x976a,0x0003,1},{0x976b,0x0061,1},
++	{0x976c,0x0011,1},{0x976d,0x0003,1},{0x976e,0x0002,1},{0x976f,0x0004,1},{0x9770,0x000a,1},{0x9771,0x0001,1},
++	{0x9772,0x0004,1},{0x9773,0x0001,1},{0x9776,0x0001,1},{0x9777,0x0078,1},{0x9778,0x000f,1},{0x9779,0x00bf,1},
++	{0x977a,0x000a,1},{0x977b,0x0057,1},{0x977c,0x000f,1},{0x977d,0x00c0,1},{0x977e,0x0008,1},{0x977f,0x00dc,1},
++	{0x9780,0x0001,1},{0x9781,0x0001,1},{0x9782,0x0001,1},{0x9783,0x0001,1},{0x9788,0x000f,1},{0x9789,0x00c0,1},
++	{0x978a,0x0008,1},{0x978b,0x00e0,1},{0x978d,0x0011,1},{0x978e,0x0001,1},{0x978f,0x0001,1},{0x9791,0x0001,1},
++	{0x9793,0x0002,1},{0x9794,0x0002,1},{0x9797,0x0000,1},{0x9798,0x0000,1},{0x9799,0x0000,1},{0x979a,0x0000,1},
++	{0x979b,0x0000,1},{0x979c,0x0001,1},{0x979f,0x00a5,1},{0x97a0,0x0003,1},{0x97a1,0x00ff,1},{0x97a2,0x00ff,1},
++	{0x97a3,0x0000,1},{0x97a4,0x0003,1},{0x97a5,0x00ff,1},{0x97a6,0x0000,1},{0x97a7,0x00ff,1},{0x97a8,0x0008,1},
++	{0x97a9,0x0010,1},{0x97aa,0x0003,1},{0x97ab,0x0004,1},{0x97ac,0x0004,1},{0x97ad,0x0000,1},{0x97ae,0x0003,1},
++	{0x97af,0x0001,1},{0xad41,0x00c1,1},{0xad42,0x0001,1},{0xad43,0x003c,1},{0xad44,0x000c,1},{0xad45,0x0080,1},
++	{0xad46,0x0022,1},{0xad48,0x0023,1},{0xad49,0x0064,1},{0xad4a,0x005a,1},{0xad4b,0x002c,1},{0xad4c,0x0001,1},
++	{0xad4d,0x00a4,1},{0xad4e,0x0001,1},{0xad4f,0x0090,1},{0xad51,0x00c1,1},{0xad52,0x0001,1},{0xad53,0x003c,1},
++	{0xad54,0x000c,1},{0xad55,0x0080,1},{0xad56,0x0022,1},{0xad58,0x0023,1},{0xad59,0x0064,1},{0xad5a,0x005a,1},
++	{0xad5b,0x002c,1},{0xad5c,0x0002,1},{0xad5d,0x006c,1},{0xad5e,0x0000,1},{0xad5f,0x00f0,1},{0xad61,0x00c1,1},
++	{0xad62,0x0001,1},{0xad63,0x003c,1},{0xad64,0x0003,1},{0xad65,0x00d8,1},{0xad66,0x001b,1},{0xad67,0x0080,1},
++	{0xad68,0x0023,1},{0xad69,0x0064,1},{0xad6a,0x005a,1},{0xad6b,0x002c,1},{0xad6c,0x0003,1},{0xad6d,0x0020,1},
++	{0xad6e,0x0002,1},{0xad6f,0x0058,1},{0xad71,0x00c1,1},{0xad72,0x0001,1},{0xad73,0x003c,1},{0xad74,0x0009,1},
++	{0xad75,0x0042,1},{0xad76,0x0016,1},{0xad77,0x00f8,1},{0xad78,0x0001,1},{0xad79,0x002b,1},{0xad7a,0x0055,1},
++	{0xad7b,0x0018,1},{0xad7c,0x0000,1},{0xad7d,0x0014,1},{0xad7e,0x0001,1},{0xad7f,0x00c2,1},{0xae10,0x0073,1},
++	{0xae11,0x004a,1},{0xae12,0x0073,1},{0xae13,0x004f,1},{0xae14,0x0074,1},{0xae15,0x0041,1},{0xae16,0x00bc,1},
++	{0xae17,0x007b,1},{0xae18,0x0030,1},{0xae19,0x00f4,1},{0xae1a,0x0030,1},{0xae1b,0x00f5,1},{0xae1c,0x0030,1},
++	{0xae1d,0x00f6,1},{0xae1e,0x0030,1},{0xae1f,0x00f7,1},{0xae7e,0x0000,1},{0xae7f,0x0000,1},{0xae80,0x0000,1},
++	{0xae81,0x0000,1},{0xae82,0x0000,1},{0xae83,0x0000,1},{0xae84,0x0000,1},{0xae85,0x0000,1},{0xae92,0x0030,1},
++	{0xae93,0x00e1,1},{0xae94,0x0030,1},{0xae95,0x00e3,1},{0xae96,0x0030,1},{0xae97,0x00e4,1},{0xae98,0x0030,1},
++	{0xae99,0x00e6,1},{0xae9a,0x0030,1},{0xae9b,0x00e7,1},{0xae9c,0x0030,1},{0xae9d,0x00e8,1},{0xae9e,0x0030,1},
++	{0xae9f,0x00df,1},{0xaea0,0x0058,1},{0xaea1,0x0056,1},{0xaea2,0x0058,1},{0xaea3,0x00d0,1},{0xaea4,0x0079,1},
++	{0xaea5,0x0014,1},{0xaea6,0x0079,1},{0xaea7,0x0028,1},{0xaea8,0x0079,1},{0xaea9,0x0029,1},{0xaeaa,0x0000,1},
++	{0xaeab,0x0000,1},{0xaeac,0x0079,1},{0xaead,0x003f,1},{0xaeae,0x0081,1},{0xaeaf,0x0012,1},{0xaf0d,0x0000,1},
++	{0xb0b6,0x0004,1},{0xb0b7,0x0005,1},{0xb0b9,0x0005,1},{0xb0e0,0x0039,1},{0xb0e1,0x0032,1},{0xb0e3,0x002d,1},
++	{0xbc1a,0x0028,1},{0xbc89,0x00d8,1},{0x30a1,0x0001,1},{0x5875,0x0001,1},{0x40b8,0x0002,1},{0x40b9,0x0001,1},
++	{0x40ba,0x0003,1},{0x40bb,0x0000,1},
++};
++/* 73 entries */
++static const struct rear_reg imx333_2016x1512[] = {
++	{0x9007,0x0000,1},{0x0112,0x000a,1},{0x0113,0x000a,1},{0x0114,0x0003,1},{0x0220,0x0000,1},{0x0221,0x0011,1},
++	{0x0340,0x0006,1},{0x0341,0x0048,1},{0x0342,0x0043,1},{0x0343,0x00a0,1},{0x0381,0x0001,1},{0x0383,0x0001,1},
++	{0x0385,0x0001,1},{0x0387,0x0001,1},{0x0900,0x0001,1},{0x0901,0x0022,1},{0x30f4,0x0002,1},{0x30f5,0x008a,1},
++	{0x30f6,0x0000,1},{0x30f7,0x0014,1},{0x31a0,0x0002,1},{0x31a5,0x0000,1},{0x31a6,0x0000,1},{0x560f,0x00c4,1},
++	{0x58d0,0x000e,1},{0x7928,0x0008,1},{0x7929,0x0008,1},{0x30df,0x00fd,1},{0x30e1,0x00fb,1},{0x30e3,0x00fd,1},
++	{0x30e4,0x0001,1},{0x30e6,0x0002,1},{0x30e7,0x0000,1},{0x30e8,0x0001,1},{0x8112,0x0000,1},{0x7441,0x005a,1},
++	{0xbc7b,0x002c,1},{0x734a,0x0023,1},{0x734f,0x0064,1},{0x793f,0x0002,1},{0x7914,0x0002,1},{0x5856,0x0004,1},
++	{0x0344,0x0000,1},{0x0345,0x0000,1},{0x0346,0x0000,1},{0x0347,0x0000,1},{0x0348,0x000f,1},{0x0349,0x00bf,1},
++	{0x034a,0x000b,1},{0x034b,0x00cf,1},{0x034c,0x0007,1},{0x034d,0x00e0,1},{0x034e,0x0005,1},{0x034f,0x00e8,1},
++	{0x0408,0x0000,1},{0x0409,0x0000,1},{0x040a,0x0000,1},{0x040b,0x0000,1},{0x040c,0x0007,1},{0x040d,0x00e0,1},
++	{0x040e,0x0005,1},{0x040f,0x00e8,1},{0x0301,0x0003,1},{0x0303,0x0002,1},{0x0305,0x0004,1},{0x0306,0x0000,1},
++	{0x0307,0x00c1,1},{0x0309,0x000a,1},{0x030b,0x0001,1},{0x030d,0x0004,1},{0x030e,0x0001,1},{0x030f,0x003c,1},
++	{0x0310,0x0001,1},
++};
++/* 73 entries */
++static const struct rear_reg imx333_8064x3024[] = {
++	{0x9007,0x0000,1},{0x0112,0x000a,1},{0x0113,0x000a,1},{0x0114,0x0003,1},{0x0220,0x0061,1},{0x0221,0x0011,1},
++	{0x0340,0x000c,1},{0x0341,0x0080,1},{0x0342,0x0022,1},{0x0343,0x0000,1},{0x0381,0x0001,1},{0x0383,0x0001,1},
++	{0x0385,0x0001,1},{0x0387,0x0001,1},{0x0900,0x0000,1},{0x0901,0x0011,1},{0x30f4,0x0001,1},{0x30f5,0x00a4,1},
++	{0x30f6,0x0001,1},{0x30f7,0x0090,1},{0x31a0,0x0001,1},{0x31a5,0x0001,1},{0x31a6,0x0000,1},{0x560f,0x0042,1},
++	{0x58d0,0x000e,1},{0x7928,0x0008,1},{0x7929,0x0008,1},{0x30df,0x00fd,1},{0x30e1,0x00fb,1},{0x30e3,0x00fd,1},
++	{0x30e4,0x0001,1},{0x30e6,0x0002,1},{0x30e7,0x0000,1},{0x30e8,0x0001,1},{0x8112,0x0000,1},{0x7441,0x005a,1},
++	{0xbc7b,0x002c,1},{0x734a,0x0023,1},{0x734f,0x0064,1},{0x793f,0x0002,1},{0x7914,0x0002,1},{0x5856,0x0004,1},
++	{0x0344,0x0000,1},{0x0345,0x0000,1},{0x0346,0x0000,1},{0x0347,0x0000,1},{0x0348,0x000f,1},{0x0349,0x00bf,1},
++	{0x034a,0x000b,1},{0x034b,0x00cf,1},{0x034c,0x001f,1},{0x034d,0x0080,1},{0x034e,0x000b,1},{0x034f,0x00d0,1},
++	{0x0408,0x0000,1},{0x0409,0x0000,1},{0x040a,0x0000,1},{0x040b,0x0000,1},{0x040c,0x000f,1},{0x040d,0x00c0,1},
++	{0x040e,0x000b,1},{0x040f,0x00d0,1},{0x0301,0x0003,1},{0x0303,0x0002,1},{0x0305,0x0004,1},{0x0306,0x0000,1},
++	{0x0307,0x00c1,1},{0x0309,0x000a,1},{0x030b,0x0001,1},{0x030d,0x0004,1},{0x030e,0x0001,1},{0x030f,0x003c,1},
++	{0x0310,0x0001,1},
++};

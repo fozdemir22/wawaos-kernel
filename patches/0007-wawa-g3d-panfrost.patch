@@ -1,0 +1,575 @@
+diff --git a/drivers/soc/samsung/Makefile b/drivers/soc/samsung/Makefile
+--- a/drivers/soc/samsung/Makefile
++++ b/drivers/soc/samsung/Makefile
+@@ -15,3 +15,4 @@ obj-$(CONFIG_EXYNOS_REGULATOR_COUPLER) += exynos-regulator-coupler.o
+ 
+ obj-$(CONFIG_SAMSUNG_PM_CHECK)	+= s3c-pm-check.o
+ obj-$(CONFIG_ARCH_EXYNOS)	+= wawa-abox.o
++obj-$(CONFIG_ARCH_EXYNOS)	+= wawa-g3d.o
+diff --git a/drivers/soc/samsung/wawa-g3d.c b/drivers/soc/samsung/wawa-g3d.c
+new file mode 100644
+index 0000000..d46721b
+--- /dev/null
++++ b/drivers/soc/samsung/wawa-g3d.c
+@@ -0,0 +1,561 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * WawaOS: Exynos 8895 G3D (Mali-G71 MP20) power domain and clock for Panfrost.
++ *
++ * From Samsung's 4.4 kernel for the S8:
++ *  - pd-g3d (exynos8895-pm-domains.dtsi): PMU 0x164840E0 CONFIGURATION,
++ *    +4 STATUS.
++ *  - pmucal_local_exynos8895.h g3d_on: CMU_G3D PLL_CON2_PLL_G3D (0x148) =
++ *    0x30000003, PLL_CON0_PLL_G3D (0x140) bit4, PLL_CON0_MUX_CLKCMU_
++ *    EMBEDDED_G3D_USER (0x100) bit4, CONFIGURATION = 0xF, wait STATUS = 0xF.
++ *    g3d_off: CONFIGURATION = 0, wait STATUS = 0.
++ *  - The G3D supply (BUCK6) is always on; clock rate and voltage belong to the
++ *    ACPM firmware (DVFS). Step 1 (this file) does not change either: the clock
++ *    reports whatever rate PLL_G3D runs at (PLL_CON0: M[25:16] P[13:8] S[2:0],
++ *    FIN 26 MHz).
++ *  - Step 2: ask the ACPM firmware (read only, FREQ_GET) what G3D rate it
++ *    thinks is set: Samsung acpm_dvfs.c exynos_acpm_get_rate(), vclk
++ *    ACPM_DVFS_G3D 0x0B040004 -> id 4. Channel 0: Samsung's cal_if_init()
++ *    hands the clock-controller@15a80000 node (acpm-ipc-channel = <0>) to
++ *    exynos_acpm_set_device(); channel 5 is the "acpm_dvfs" node's MIF
++ *    notification channel (our 1937 requests there timed out, -110).
++ *    Read on demand from sysfs acpm_rate, raw, to learn the unit the firmware
++ *    uses before any FREQ_REQ.
++ *  - Step 3 (approved by the developer 2026-12-01): clock scaling. clk_set_rate sends
++ *    ACPM FREQ_REQ {id 4, rate, 0, 0} on channel 5, exactly like Samsung's
++ *    exynos_acpm_set_rate(); the firmware picks the voltage. Rates are limited
++ *    to Samsung's S8 range 260..546 MHz (gpu_max_clock_limit 546000) and to a
++ *    temperature cap from the GPU TMU (0x10084000, sensor 0), following
++ *    Samsung's gpu trips 78/88/115 C and cooling steps 546/455/385/338/260.
++ *    While the power domain is off the request is kept and sent after g3d_on.
++ */
++#include <linux/workqueue.h>
++#include "../../firmware/samsung/exynos-acpm.h"
++#define WG3D_ACPM_DVFS_CHAN	0
++#define WG3D_ACPM_G3D_ID	4
++#include <linux/clk-provider.h>
++#include <linux/delay.h>
++#include <linux/firmware/samsung/exynos-acpm-protocol.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/pm_domain.h>
++
++#define G3D_CONFIG		0x0
++#define G3D_STATUS		0x4
++#define CMU_MUX_G3D_USER	0x100
++#define CMU_PLL_CON0		0x140
++#define CMU_PLL_CON2		0x148
++
++/* Unit on the wire: kHz. Build 1945 sent Hz (reading Samsung's Mali code
++ * gpu_set_dvfs as clock_kHz * 1000): the firmware acked on channel 0 but the
++ * PLL never moved. Samsung's CMUCAL rate tables (cmucal-vclk.c vdd_g3d_lut
++ * 860000/600000/300000) and mainline's ACPM DVFS (gs101) both use kHz.
++ * FREQ_GET answers 0 for G3D (Samsung reads the G3D rate from the CMU). */
++#define ACPM_FREQ_REQ		0
++#define ACPM_FREQ_GET		1
++#define WG3D_MIN		260000000UL
++#define WG3D_MAX		546000000UL
++
++#define TMU_TRIMINFO		0x0
++#define TMU_CONTROL		0x20
++#define TMU_CURRENT_TEMP	0x40
++
++static const unsigned long wg3d_steps[] = { 546000000, 455000000, 385000000, 338000000, 260000000 };
++
++/* Direct clock + voltage control (build 2026-12-02): the ACPM firmware acks
++ * G3D FREQ_REQ but never moves PLL_G3D, so the driver sets them itself,
++ * like Samsung's CMUCAL ra_set_pll() does (mux to oscillator, new PMS, wait
++ * for lock, mux back) and with the voltages of the firmware's own G3D table
++ * for this chip (APM SRAM +0x98a0: 546000 kHz 643750 uV, 455000 618750,
++ * 385000 612500, 338000 606250, 260000 606250).
++ * PLL_G3D PLL_CON0 (0x140): FIN 26 MHz, Fout = 26 * M / (P << S). The PLL
++ * address and the M/P/S per level are the firmware's own, read from its
++ * frequency/voltage map in APM SRAM (fvmap at 0x16509400, domain 4 "G3D":
++ * pll addr 0xa3800140 = CMU_G3D + 0x140, pms 0x810400 .. 0xa00402 =
++ * M << 16 | P << 8 | S, init level 260 MHz), the same map Samsung's
++ * cal-if/fvmap.c reads.
++ * Supply: S2MPS17 BUCK6 (vdd_g3d), B6OUT1 0x24 / B6OUT2 0x25 (DVS pin picks
++ * one), 300 mV + 6.25 mV * sel, written through ACPM (PMIC channel 2, page 1).
++ * Each register is only ever raised above its boot value, and only to the
++ * table voltage; nothing is written if the boot values look unexpected. */
++#define PMIC_CHAN	2
++#define PMIC_PAGE	1
++#define B6OUT1		0x24
++#define B6OUT2		0x25
++#define VSEL(uv)	(((uv) - 300000) / 6250)
++#define VSEL_SANE_MIN	VSEL(550000)
++#define VSEL_SANE_MAX	VSEL(700000)
++#define VSEL_ABS_MAX	VSEL(656250)	/* never above the table's top entry */
++
++static const struct wg3d_level { unsigned long rate; u16 m; u8 p, s; u8 vsel; } wg3d_levels[] = {
++	{ 260000000, 0xa0, 4, 2, VSEL(606250) },	/* = bootloader setting a0a00412 */
++	{ 338000000, 0x68, 4, 1, VSEL(606250) },
++	{ 385000000, 0x94, 5, 1, VSEL(612500) },
++	{ 455000000, 0x8c, 4, 1, VSEL(618750) },
++	{ 546000000, 0xa8, 4, 1, VSEL(643750) },
++};
++
++struct wg3d {
++	struct device *dev;
++	void __iomem *pmu, *cmu, *tmu;
++	struct generic_pm_domain pd;
++	struct clk_hw hw;
++	struct acpm_handle *acpm;
++	struct mutex lock;
++	unsigned long want, sent, cap;
++	int powered, temp, last_ret;
++	u32 reply[4];
++	int vok;			/* boot voltages read and sane */
++	u8 vboot[2], vnow[2];
++	u8 vraw[2];
++	int vret[2];
++	int cur;			/* index into wg3d_levels */
++	int pll_err;
++	struct delayed_work thermal;
++};
++
++static struct acpm_handle *wg3d_acpm(struct wg3d *g)
++{
++	struct device_node *np;
++
++	if (!IS_ERR_OR_NULL(g->acpm))
++		return g->acpm;
++	np = of_find_compatible_node(NULL, NULL, "wawaos,exynos8895-acpm-ipc");
++	g->acpm = np ? devm_acpm_get_by_node(g->dev, np) : ERR_PTR(-ENODEV);
++	of_node_put(np);
++	return IS_ERR(g->acpm) ? NULL : g->acpm;
++}
++
++static int wg3d_level_for(unsigned long r)
++{
++	int i;
++
++	for (i = ARRAY_SIZE(wg3d_levels) - 1; i > 0 && wg3d_levels[i].rate > r; i--)
++		;
++	return i;
++}
++
++/* read BUCK6 boot voltages once; lock held */
++static int wg3d_vinit(struct wg3d *g)
++{
++	struct acpm_handle *h;
++	u8 v1 = 0, v2 = 0;
++	int r1, r2;
++
++	if (g->vok)
++		return g->vok > 0 ? 0 : -EIO;
++	h = wg3d_acpm(g);
++	if (!h)
++		return -EPROBE_DEFER;
++	r1 = h->ops->pmic.read_reg(h, PMIC_CHAN, PMIC_PAGE, B6OUT1, 0, &v1);
++	r2 = h->ops->pmic.read_reg(h, PMIC_CHAN, PMIC_PAGE, B6OUT2, 0, &v2);
++	g->vraw[0] = v1; g->vraw[1] = v2; g->vret[0] = r1; g->vret[1] = r2;
++	dev_info(g->dev, "BUCK6 vdd_g3d boot: B6OUT1 0x%02x (%u uV, ret %d) B6OUT2 0x%02x (%u uV, ret %d)\n",
++		 v1, 300000 + v1 * 6250, r1, v2, 300000 + v2 * 6250, r2);
++	if (r1 || r2) {
++		dev_err(g->dev, "BUCK6 read failed (%d %d): will retry\n", r1, r2);
++		return -EIO;
++	}
++	/* only B6OUT1 is used: Samsung's dreamlte DT has dvs_en = <0>, so the PMIC
++	 * never switches to B6OUT2 (0x48 = 750 mV on the developer's phone, left alone).
++	 * B6OUT1 boots at 0x31 = 606.25 mV, the firmware's 260 MHz voltage. */
++	if (v1 < VSEL_SANE_MIN || v1 > VSEL_SANE_MAX) {
++		dev_err(g->dev, "BUCK6 values unexpected: GPU stays at 260 MHz\n");
++		g->vok = -1;
++		return -EIO;
++	}
++	g->vboot[0] = g->vnow[0] = v1;
++	g->vboot[1] = g->vnow[1] = v2;
++	g->vok = 1;
++	return 0;
++}
++
++/* set BUCK6 for a level: never below the boot value, never above the table top */
++static int wg3d_volt(struct wg3d *g, u8 sel)
++{
++	static const u8 regs[1] = { B6OUT1 };
++	struct acpm_handle *h = wg3d_acpm(g);
++	int i, ret;
++
++	for (i = 0; i < 1; i++) {
++		u8 v = max(sel, g->vboot[i]);
++
++		if (v > VSEL_ABS_MAX && v > g->vboot[i])
++			v = max_t(u8, VSEL_ABS_MAX, g->vboot[i]);
++		if (v == g->vnow[i])
++			continue;
++		ret = h->ops->pmic.write_reg(h, PMIC_CHAN, PMIC_PAGE, regs[i], 0, v);
++		if (ret) {
++			dev_err(g->dev, "BUCK6 write 0x%02x = 0x%02x failed: %d\n", regs[i], v, ret);
++			return ret;
++		}
++		g->vnow[i] = v;
++	}
++	udelay(100);		/* ramp (a few mV/us) and settle */
++	return 0;
++}
++
++/* reprogram PLL_G3D; lock held, domain powered */
++static int wg3d_pll(struct wg3d *g, const struct wg3d_level *l)
++{
++	void __iomem *r = g->cmu + CMU_PLL_CON0;
++	u32 old = readl(r), c, st;
++	int ret;
++
++	writel(old & ~BIT(4), r);		/* GPU on the 26 MHz oscillator */
++	udelay(2);
++	c = old & ~(BIT(4) | BIT(31) | (0x3ff << 16) | (0x3f << 8) | 0x7);
++	writel(c, r);				/* PLL off */
++	c |= (u32)l->m << 16 | (u32)l->p << 8 | l->s;
++	writel(c, r);
++	writel(c | BIT(31), r);			/* on with the new PMS */
++	ret = readl_poll_timeout_atomic(r, st, st & BIT(29), 1, 2000);
++	if (ret) {
++		dev_err(g->dev, "PLL_G3D did not lock at %lu MHz (%08x), going back\n", l->rate / 1000000, st);
++		writel(old & ~(BIT(4) | BIT(31)), r);
++		writel((old & ~BIT(4)) | BIT(31), r);
++		readl_poll_timeout_atomic(r, st, st & BIT(29), 1, 2000);
++		writel(old, r);
++		g->pll_err++;
++		return ret;
++	}
++	writel(c | BIT(31) | BIT(4), r);	/* back on the PLL */
++	return 0;
++}
++
++/* move to the wanted rate (clamped to the thermal cap); lock held */
++static void wg3d_apply(struct wg3d *g)
++{
++	unsigned long r = clamp(g->want, WG3D_MIN, min(g->cap, WG3D_MAX));
++	int n = wg3d_level_for(r), ret;
++	const struct wg3d_level *l = &wg3d_levels[n];
++
++	if (!g->powered || l->rate == g->sent)
++		return;
++	if (wg3d_vinit(g))
++		return;
++	if (n > g->cur && (ret = wg3d_volt(g, l->vsel))) {	/* up: voltage first */
++		g->last_ret = ret;
++		return;
++	}
++	ret = wg3d_pll(g, l);
++	g->last_ret = ret;
++	if (ret) {
++		wg3d_volt(g, wg3d_levels[g->cur].vsel);
++		return;
++	}
++	if (n < g->cur)						/* down: voltage after */
++		wg3d_volt(g, l->vsel);
++	g->cur = n;
++	g->sent = l->rate;
++}
++
++/* GPU temperature in C from the G3D TMU, -1 if it is not running */
++static int wg3d_temp(struct wg3d *g)
++{
++	u32 trim, code, e1, e2;
++
++	if (!g->tmu || !(readl(g->tmu + TMU_CONTROL) & 1))
++		return -1;
++	trim = readl(g->tmu + TMU_TRIMINFO);
++	code = readl(g->tmu + TMU_CURRENT_TEMP) & 0x1ff;
++	e1 = trim & 0x1ff;
++	e2 = (trim >> 9) & 0x1ff;
++	if (!e1)
++		e1 = 55;			/* Samsung tmu_efuse_value */
++	if (((trim >> 23) & 1) && e2 > e1)	/* two-point trimming */
++		return (int)(code - e1) * (85 - 25) / (int)(e2 - e1) + 25;
++	return (int)code - (int)e1 + 25;	/* one-point (Samsung DT cal_type) */
++}
++
++static void wg3d_thermal_work(struct work_struct *w)
++{
++	struct wg3d *g = container_of(to_delayed_work(w), struct wg3d, thermal);
++	int t = wg3d_temp(g), i;
++	unsigned long cap = g->cap;
++
++	mutex_lock(&g->lock);
++	g->temp = t;
++	if (t < 0)
++		cap = 455000000;		/* no temperature: stay one step below max */
++	else if (t >= 105)
++		cap = 260000000;
++	else if (t >= 88) {			/* passive trip: step down every 250 ms */
++		for (i = 0; i < ARRAY_SIZE(wg3d_steps) - 1 && wg3d_steps[i] >= cap; i++)
++			;
++		cap = wg3d_steps[i];
++	} else if (t >= 78)
++		cap = min(cap, 455000000UL);
++	else if (t < 76)
++		cap = WG3D_MAX;			/* 2 C hysteresis (Samsung gpu-alert0) */
++	if (cap != g->cap) {
++		dev_info(g->dev, "GPU %d C: limit %lu MHz\n", t, cap / 1000000);
++		g->cap = cap;
++		wg3d_apply(g);
++	}
++	mutex_unlock(&g->lock);
++	schedule_delayed_work(&g->thermal, msecs_to_jiffies(250));
++}
++
++static unsigned long wg3d_recalc(struct clk_hw *hw, unsigned long parent);
++
++static int wg3d_on(struct generic_pm_domain *pd)
++{
++	struct wg3d *g = container_of(pd, struct wg3d, pd);
++	u32 st;
++	int ret;
++
++	writel(0x30000003, g->cmu + CMU_PLL_CON2);
++	writel(readl(g->cmu + CMU_PLL_CON0) | BIT(4), g->cmu + CMU_PLL_CON0);
++	writel(readl(g->cmu + CMU_MUX_G3D_USER) | BIT(4), g->cmu + CMU_MUX_G3D_USER);
++	writel((readl(g->pmu + G3D_CONFIG) & ~0xf) | 0xf, g->pmu + G3D_CONFIG);
++	ret = readl_poll_timeout_atomic(g->pmu + G3D_STATUS, st, (st & 0xf) == 0xf, 10, 20000);
++	if (ret) {
++		dev_err(g->dev, "pd-g3d did not power on (status %08x)\n", st);
++		return ret;
++	}
++	mutex_lock(&g->lock);
++	g->powered = 1;
++	g->sent = wg3d_recalc(&g->hw, 0);	/* the PLL keeps its setting across a power cycle */
++	g->cur = wg3d_level_for(g->sent);
++	wg3d_apply(g);
++	mutex_unlock(&g->lock);
++	return 0;
++}
++
++static int wg3d_off(struct generic_pm_domain *pd)
++{
++	struct wg3d *g = container_of(pd, struct wg3d, pd);
++	u32 st;
++	int ret;
++
++	mutex_lock(&g->lock);
++	g->powered = 0;
++	mutex_unlock(&g->lock);
++	writel(readl(g->pmu + G3D_CONFIG) & ~0xf, g->pmu + G3D_CONFIG);
++	ret = readl_poll_timeout_atomic(g->pmu + G3D_STATUS, st, !(st & 0xf), 10, 20000);
++	if (ret)
++		dev_err(g->dev, "pd-g3d did not power off (status %08x)\n", st);
++	return ret;
++}
++
++static unsigned long wg3d_recalc(struct clk_hw *hw, unsigned long parent)
++{
++	struct wg3d *g = container_of(hw, struct wg3d, hw);
++	u32 c = readl(g->cmu + CMU_PLL_CON0);
++	u64 m = (c >> 16) & 0x3ff, p = (c >> 8) & 0x3f, s = c & 0x7;
++
++	if (!(c & BIT(4)) || !p)		/* PLL not selected: 26 MHz oscillator */
++		return 26000000;
++	return div64_u64(26000000ULL * m, p << s);
++}
++
++/* /sys/bus/platform/devices/164840e0.g3d/acpm_rate: FREQ_GET (read only) */
++static ssize_t acpm_rate_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct device_node *np = of_find_compatible_node(NULL, NULL, "wawaos,exynos8895-acpm-ipc");
++	struct acpm_handle *h = np ? devm_acpm_get_by_node(dev, np) : ERR_PTR(-ENODEV);
++	unsigned long r;
++
++	of_node_put(np);
++	if (IS_ERR(h))
++		return sysfs_emit(buf, "acpm error %ld\n", PTR_ERR(h));
++	r = h->ops->dvfs.get_rate(h, WG3D_ACPM_DVFS_CHAN, WG3D_ACPM_G3D_ID);
++	return sysfs_emit(buf, "ch %d id %d FREQ_GET raw %lu\n", WG3D_ACPM_DVFS_CHAN, WG3D_ACPM_G3D_ID, r / 1000);
++}
++static DEVICE_ATTR_RO(acpm_rate);
++
++static int wg3d_determine(struct clk_hw *hw, struct clk_rate_request *req)
++{
++	req->rate = wg3d_levels[wg3d_level_for(clamp(req->rate, WG3D_MIN, WG3D_MAX))].rate;
++	return 0;
++}
++
++static int wg3d_set(struct clk_hw *hw, unsigned long rate, unsigned long parent)
++{
++	struct wg3d *g = container_of(hw, struct wg3d, hw);
++
++	mutex_lock(&g->lock);
++	g->want = rate;
++	wg3d_apply(g);
++	mutex_unlock(&g->lock);
++	return 0;
++}
++
++/* sysfs status: what was asked, what was sent, the PLL, temperature, cap */
++static ssize_t dvfs_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct wg3d *g = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "want %lu sent %lu pll %lu cap %lu temp %d powered %d last_ret %d con0 %08x b6out1 %u b6out2 %u boot %u %u vok %d pll_err %d read 0x%02x/%d 0x%02x/%d\n",
++			  g->want / 1000000, g->sent / 1000000, wg3d_recalc(&g->hw, 0) / 1000000,
++			  g->cap / 1000000, g->temp, g->powered, g->last_ret, readl(g->cmu + CMU_PLL_CON0),
++			  300000 + g->vnow[0] * 6250, 300000 + g->vnow[1] * 6250,
++			  300000 + g->vboot[0] * 6250, 300000 + g->vboot[1] * 6250, g->vok, g->pll_err,
++			  g->vraw[0], g->vret[0], g->vraw[1], g->vret[1]);
++}
++static DEVICE_ATTR_RO(dvfs);
++
++/* read only: the BUCK6 registers as the PMIC reports them right now */
++static ssize_t pmic_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct wg3d *g = dev_get_drvdata(dev);
++	static const struct { u8 reg; const char *name; } r[] = {
++		{ 0x00, "PMIC_ID" }, { 0x23, "B6CTRL" }, { 0x24, "B6OUT1" }, { 0x25, "B6OUT2" },
++		{ 0x38, "BUCK6_PH_DVS" }, { 0x5e, "L33CTRL" },
++	};
++	struct acpm_handle *h;
++	int i, n = 0;
++
++	mutex_lock(&g->lock);
++	h = wg3d_acpm(g);
++	for (i = 0; h && i < ARRAY_SIZE(r); i++) {
++		u8 v = 0;
++		int ret = h->ops->pmic.read_reg(h, PMIC_CHAN, PMIC_PAGE, r[i].reg, 0, &v);
++
++		n += sysfs_emit_at(buf, n, "%s 0x%02x = 0x%02x (%u uV if a buck) ret %d\n",
++				   r[i].name, r[i].reg, v, 300000 + v * 6250, ret);
++	}
++	mutex_unlock(&g->lock);
++	return h ? n : sysfs_emit(buf, "no ACPM\n");
++}
++static DEVICE_ATTR_RO(pmic);
++
++/* Why the phone powered on, read only (for WawaOS's off-mode charging
++ * screen: our boot loader chain does not pass Samsung's charger flag on the
++ * command line). S2MPS17 PWRONSRC 0x0E / OFFSRC 0x0F, bits as Samsung's
++ * sec_debug_reset_reason: 0 PWRON (key), 1 JIGONB, 2 ACOKB (charger),
++ * 3 MRST, 4 ALARM, 5 INST_ACOK, 6 SMPL, 7 WTSR. Read once, then cached. */
++static ssize_t pwronsrc_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct wg3d *g = dev_get_drvdata(dev);
++	static int done, r1, r2;
++	static u8 on, off;
++	struct acpm_handle *h;
++
++	mutex_lock(&g->lock);
++	if (!done && (h = wg3d_acpm(g))) {
++		r1 = h->ops->pmic.read_reg(h, PMIC_CHAN, PMIC_PAGE, 0x0e, 0, &on);
++		r2 = h->ops->pmic.read_reg(h, PMIC_CHAN, PMIC_PAGE, 0x0f, 0, &off);
++		done = !r1 && !r2;
++	}
++	mutex_unlock(&g->lock);
++	return sysfs_emit(buf, "pwronsrc 0x%02x offsrc 0x%02x ret %d %d\n", on, off, r1, r2);
++}
++static DEVICE_ATTR_RO(pwronsrc);
++
++/* S2MPS17 real-time clock, READ ONLY: ACPM access type 2 (RTC block, as
++ * Samsung's s2mps17 driver number it). Layout measured on the phone
++ * (2026-12-04, matched network time): 0 CTRL, 1 WTSR_SMPL, 2 UPDATE,
++ * 3 CAPSEL, 4 MSEC, 5 SEC, 6 MIN, 7 HOUR (bit 6 = 24 h flag), 8 WEEKDAY (bit
++ * mask), 9 DATE, 10 MONTH, 11 YEAR (from 2000), binary, UTC (set by Android).
++ * Nothing is written; the values read are current at every boot. */
++static ssize_t rtc_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct wg3d *g = dev_get_drvdata(dev);
++	struct acpm_handle *h;
++	u8 v[0x1b] = { 0 };
++	int ret = -ENODEV, i, n;
++
++	mutex_lock(&g->lock);
++	if ((h = wg3d_acpm(g)))
++		for (i = 0, ret = 0; i < ARRAY_SIZE(v) && !ret; i++)
++			ret = h->ops->pmic.read_reg(h, PMIC_CHAN, 2, i, 0, &v[i]);
++	mutex_unlock(&g->lock);
++	n = sysfs_emit(buf, "rtc 20%02u-%02u-%02u %02u:%02u:%02u wday 0x%02x ret %d\nraw",
++		       v[11] & 0x7f, v[10] & 0x0f, v[9] & 0x1f, v[7] & 0x1f, v[6] & 0x7f, v[5] & 0x7f, v[8], ret);
++	for (i = 0; i < ARRAY_SIZE(v); i++)
++		n += sysfs_emit_at(buf, n, " %02x", v[i]);
++	n += sysfs_emit_at(buf, n, "\n");
++	return n;
++}
++static DEVICE_ATTR_RO(rtc);
++
++/* Exynos CHIPID block (0x10000000), READ ONLY: product ID word and the chip's
++ * unique ID words at 0x14 / 0x18 (Samsung's "unique id"). Used by wawa-ui as
++ * a phone-bound input to the screen-lock key. Root only (0400). */
++/* (chipid attribute removed 2026-12-05: the CHIPID unique words are
++ * secure-only, reading them from Linux is a synchronous external abort) */
++
++static const struct clk_ops wg3d_clk_ops = {
++	.recalc_rate = wg3d_recalc,
++	.determine_rate = wg3d_determine,
++	.set_rate = wg3d_set,
++};
++
++static int wg3d_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct clk_init_data init = { .name = "wawa-g3d", .ops = &wg3d_clk_ops,
++				      .flags = CLK_GET_RATE_NOCACHE };
++	struct wg3d *g;
++	struct resource *r;
++	int ret;
++
++	g = devm_kzalloc(dev, sizeof(*g), GFP_KERNEL);
++	if (!g)
++		return -ENOMEM;
++	g->dev = dev;
++	mutex_init(&g->lock);
++	g->cap = 455000000;
++	g->want = WG3D_MIN;
++	g->temp = -1;
++	platform_set_drvdata(pdev, g);
++	r = platform_get_resource_byname(pdev, IORESOURCE_MEM, "pmu");
++	g->pmu = r ? devm_ioremap(dev, r->start, resource_size(r)) : NULL;   /* PMU is shared: no request */
++	g->cmu = devm_platform_ioremap_resource_byname(pdev, "cmu");
++	if (!g->pmu || IS_ERR(g->cmu))
++		return -ENOMEM;
++	r = platform_get_resource_byname(pdev, IORESOURCE_MEM, "tmu");
++	g->tmu = r ? devm_ioremap(dev, r->start, resource_size(r)) : NULL;   /* shared TMU block, read only */
++
++	dev_info(dev, "pd-g3d config %08x status %08x, CMU mux %08x pll_con0 %08x pll_con2 %08x\n",
++		 readl(g->pmu + G3D_CONFIG), readl(g->pmu + G3D_STATUS), readl(g->cmu + CMU_MUX_G3D_USER),
++		 readl(g->cmu + CMU_PLL_CON0), readl(g->cmu + CMU_PLL_CON2));
++
++	g->hw.init = &init;
++	ret = devm_clk_hw_register(dev, &g->hw);
++	if (ret)
++		return ret;
++	ret = devm_of_clk_add_hw_provider(dev, of_clk_hw_simple_get, &g->hw);
++	if (ret)
++		return ret;
++	dev_info(dev, "G3D clock now %lu Hz\n", clk_hw_get_rate(&g->hw));
++	device_create_file(dev, &dev_attr_acpm_rate);
++	device_create_file(dev, &dev_attr_dvfs);
++	device_create_file(dev, &dev_attr_pmic);
++	device_create_file(dev, &dev_attr_pwronsrc);
++	device_create_file(dev, &dev_attr_rtc);
++	g->powered = (readl(g->pmu + G3D_STATUS) & 0xf) == 0xf;
++	g->sent = wg3d_recalc(&g->hw, 0);	/* bootloader rate (PLL reads 260 MHz) */
++	g->cur = wg3d_level_for(g->sent);
++	INIT_DELAYED_WORK(&g->thermal, wg3d_thermal_work);
++	schedule_delayed_work(&g->thermal, msecs_to_jiffies(1000));
++	g->pd.name = "pd-g3d";
++	g->pd.power_on = wg3d_on;
++	g->pd.power_off = wg3d_off;
++	ret = pm_genpd_init(&g->pd, NULL, (readl(g->pmu + G3D_STATUS) & 0xf) != 0xf);
++	if (ret)
++		return ret;
++	return of_genpd_add_provider_simple(dev->of_node, &g->pd);
++}
++
++static const struct of_device_id wg3d_of_match[] = {
++	{ .compatible = "wawaos,exynos8895-g3d" },
++	{ }
++};
++
++static struct platform_driver wg3d_driver = {
++	.probe = wg3d_probe,
++	.driver = {
++		.name = "wawa-g3d",
++		.of_match_table = wg3d_of_match,
++		.suppress_bind_attrs = true,
++	},
++};
++static int __init wg3d_init(void) { return platform_driver_register(&wg3d_driver); }
++postcore_initcall(wg3d_init);
++MODULE_LICENSE("GPL");

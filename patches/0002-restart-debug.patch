@@ -1,0 +1,299 @@
+diff --git a/arch/arm64/kernel/process.c b/arch/arm64/kernel/process.c
+index 581f80e9b..32d1b2ac8 100644
+--- a/arch/arm64/kernel/process.c
++++ b/arch/arm64/kernel/process.c
+@@ -114,7 +114,9 @@ void machine_halt(void)
+ void machine_power_off(void)
+ {
+ 	local_irq_disable();
++	pr_emerg("wawa poweroff: 5 stopping other cpus\n");
+ 	smp_send_stop();
++	pr_emerg("wawa poweroff: 6 calling power-off handler\n");
+ 	do_kernel_power_off();
+ }
+ 
+@@ -131,7 +133,9 @@ void machine_restart(char *cmd)
+ {
+ 	/* Disable interrupts first */
+ 	local_irq_disable();
++	pr_emerg("wawa restart: 6 stopping other cpus\n");
+ 	smp_send_stop();
++	pr_emerg("wawa restart: 7 other cpus stopped, calling restart handlers\n");
+ 
+ 	/*
+ 	 * UpdateCapsule() depends on the system being reset via
+diff --git a/drivers/base/core.c b/drivers/base/core.c
+index 4c0c37399..60743ae68 100644
+--- a/drivers/base/core.c
++++ b/drivers/base/core.c
+@@ -4920,12 +4920,10 @@ void device_shutdown(void)
+ 			dev->class->shutdown_pre(dev);
+ 		}
+ 		if (dev->bus && dev->bus->shutdown) {
+-			if (initcall_debug)
+-				dev_info(dev, "shutdown\n");
++			dev_info(dev, "wawa shutdown\n");
+ 			dev->bus->shutdown(dev);
+ 		} else if (dev->driver && dev->driver->shutdown) {
+-			if (initcall_debug)
+-				dev_info(dev, "shutdown\n");
++			dev_info(dev, "wawa shutdown\n");
+ 			dev->driver->shutdown(dev);
+ 		}
+ 
+diff --git a/drivers/power/reset/syscon-reboot.c b/drivers/power/reset/syscon-reboot.c
+index 60e855cae..1dfb85eec 100644
+--- a/drivers/power/reset/syscon-reboot.c
++++ b/drivers/power/reset/syscon-reboot.c
+@@ -6,6 +6,7 @@
+  * Author: Feng Kan <fkan@apm.com>
+  */
+ #include <linux/delay.h>
++#include <linux/hrtimer.h>
+ #include <linux/io.h>
+ #include <linux/notifier.h>
+ #include <linux/mfd/syscon.h>
+@@ -33,8 +34,144 @@ struct syscon_reboot_context {
+ 	struct reboot_mode_bits catchall; /* from DT */
+ 
+ 	struct notifier_block restart_handler;
++	/* WawaOS: force the reset if the restart path hangs */
++	struct notifier_block reboot_nb;
++	struct hrtimer fallback;
++	u32 fallback_ms;
++	bool exynos_dfd;
++	bool samsung_inform;
++	char cmd[32];		/* restart command ("recovery"), saved by the reboot notifier */
+ };
+ 
++/*
++ * WawaOS: Samsung's S-Boot reads PMU INFORM2/INFORM3 after a software reset.
++ * Unless INFORM2 says "reset" (0x12345678), it treats the reset as a power
++ * off (that is why PMU 0x400 bit 0 powered the S8 off). Samsung's sec_reboot.c
++ * writes these just before SWRESET.
++ */
++#define E_PMU_INFORM2		0x0808
++#define E_PMU_INFORM3		0x080c
++#define SEC_POWER_RESET		0x12345678
++#define SEC_RESET_REASON(x)	(0x12345670 | (x))
++
++static void samsung_set_inform(struct syscon_reboot_context *ctx, const char *cmd)
++{
++	u32 reason = SEC_RESET_REASON(0);	/* unknown = normal boot */
++
++	if (cmd && !strcmp(cmd, "recovery"))
++		reason = SEC_RESET_REASON(0x4);
++	else if (cmd && !strcmp(cmd, "download"))
++		reason = SEC_RESET_REASON(0x1);
++	regmap_write(ctx->map, E_PMU_INFORM2, SEC_POWER_RESET);
++	regmap_write(ctx->map, E_PMU_INFORM3, reason);
++}
++
++static const struct reboot_mode_bits *syscon_reboot_bits(struct syscon_reboot_context *ctx,
++							  unsigned long mode)
++{
++	if (ctx->rd) {
++		if (mode < ARRAY_SIZE(ctx->rd->mode_bits) &&
++		    ctx->rd->mode_bits[mode].valid)
++			return &ctx->rd->mode_bits[mode];
++		return &ctx->rd->catchall;
++	}
++	return &ctx->catchall;
++}
++
++/*
++ * WawaOS: Exynos 8890/8895 bootloaders enable "DumpGPR" (PMU 0x500 bit 0),
++ * which also disables the reset of the Mongoose (big) cores. Samsung's
++ * kernel undoes that right before every software reset (exynos-reboot.c:
++ * mngs_reset_control(0) + dfd_set_dump_gpr(0)); without it the reset can
++ * hang. Mongoose cores: 4 on the 8895.
++ */
++#define E_PMU_RESET_SEQ_CONFIG		0x0500
++#define E_PMU_ATLAS_CPU0_RESET		0x200C
++#define E_PMU_ATLAS_DBG_RESET		0x244C
++#define E_PMU_ATLAS_NONCPU_RESET	0x240C
++#define E_DFD_EDPCSR_DUMP_EN		BIT(0)
++#define E_DFD_CLEAR_ALL			(BIT(7) | BIT(6) | BIT(5) | BIT(4))
++
++static void exynos_dfd_reset_enable(struct syscon_reboot_context *ctx, bool log)
++{
++	u32 seq = 0, v = 0;
++	int i;
++
++	regmap_read(ctx->map, E_PMU_RESET_SEQ_CONFIG, &seq);
++	if (log)
++		pr_emerg("wawa restart: PMU reset sequencer config = 0x%x\n", seq);
++	if (!(seq & E_DFD_EDPCSR_DUMP_EN))
++		return;
++	for (i = 0; i < 4; i++)
++		regmap_update_bits(ctx->map, E_PMU_ATLAS_CPU0_RESET + i * 0x80,
++				   BIT(12) | BIT(9) | BIT(8), 0);
++	regmap_update_bits(ctx->map, E_PMU_ATLAS_DBG_RESET, BIT(25) | BIT(18), 0);
++	regmap_update_bits(ctx->map, E_PMU_ATLAS_NONCPU_RESET, BIT(16), 0);
++	regmap_write(ctx->map, E_PMU_RESET_SEQ_CONFIG, E_DFD_CLEAR_ALL);
++	regmap_read(ctx->map, E_PMU_RESET_SEQ_CONFIG, &v);
++	if (log)
++		pr_emerg("wawa restart: big-core reset re-enabled, config now 0x%x\n", v);
++}
++
++/*
++ * WawaOS: on the Galaxy S8 the reset register write only restarts the phone
++ * while all CPUs are still running (from userspace it always worked; from
++ * the late restart path, after the other CPUs are stopped, it froze).
++ * So reset right after the devices are shut down, still with all CPUs up.
++ */
++static int syscon_reboot_early(struct sys_off_data *data)
++{
++	struct syscon_reboot_context *ctx = data->cb_data;
++	const struct reboot_mode_bits *b = syscon_reboot_bits(ctx, reboot_mode);
++	unsigned int before = 0;
++
++	regmap_read(ctx->map, b->offset, &before);
++	pr_emerg("wawa restart: early reset (all cpus up), cmd %s, reg 0x%x reads 0x%x, writing 0x%x%s\n",
++		 ctx->cmd[0] ? ctx->cmd : "-", b->offset, before, b->value,
++		 ctx->samsung_inform ? " after Samsung INFORM2/3" : "");
++	msleep(50); 		/* let the CACHE logger save the line above */
++	/* the RESTART_PREPARE chain gets no command (data->cmd is NULL): use the
++	 * one the reboot notifier saved, so "recovery" reaches INFORM3 */
++	if (ctx->samsung_inform)
++		samsung_set_inform(ctx, ctx->cmd[0] ? ctx->cmd : NULL);
++	/* a plain write, like Samsung's exynos-reboot.c (SWRESET = 0x1) */
++	regmap_write(ctx->map, b->offset, (before & ~b->mask) | b->value);
++	mdelay(1000);
++	pr_emerg("wawa restart: early reset did not restart, continuing\n");
++	return NOTIFY_DONE;
++}
++
++static enum hrtimer_restart syscon_reboot_fallback(struct hrtimer *t)
++{
++	struct syscon_reboot_context *ctx =
++		container_of(t, struct syscon_reboot_context, fallback);
++	const struct reboot_mode_bits *b = syscon_reboot_bits(ctx, reboot_mode);
++
++	pr_emerg("wawa restart: stuck for %u ms, forcing reset\n", ctx->fallback_ms);
++	if (ctx->exynos_dfd)
++		exynos_dfd_reset_enable(ctx, false);
++	if (ctx->samsung_inform)
++		samsung_set_inform(ctx, ctx->cmd[0] ? ctx->cmd : NULL);
++	regmap_write_bits(ctx->map, b->offset, b->mask, b->value);
++	return HRTIMER_NORESTART;
++}
++
++static int syscon_reboot_notify(struct notifier_block *nb, unsigned long code,
++				void *cmd)
++{
++	struct syscon_reboot_context *ctx =
++		container_of(nb, struct syscon_reboot_context, reboot_nb);
++
++	if (code == SYS_RESTART)
++		strscpy(ctx->cmd, cmd ? (char *)cmd : "", sizeof(ctx->cmd));
++	if (code == SYS_RESTART && ctx->fallback_ms) {
++		pr_emerg("wawa restart: fallback reset armed (%u ms)\n", ctx->fallback_ms);
++		hrtimer_start(&ctx->fallback, ms_to_ktime(ctx->fallback_ms),
++			      HRTIMER_MODE_REL);
++	}
++	return NOTIFY_DONE;
++}
++
+ static int syscon_restart_handle(struct notifier_block *this,
+ 					unsigned long mode, void *cmd)
+ {
+@@ -53,8 +190,15 @@ static int syscon_restart_handle(struct notifier_block *this,
+ 		mode_bits = &ctx->catchall;
+ 	}
+ 
++	if (ctx->exynos_dfd)
++		exynos_dfd_reset_enable(ctx, true);
++	if (ctx->samsung_inform)
++		samsung_set_inform(ctx, cmd);
++
+ 	/* Issue the reboot */
+-	regmap_update_bits(ctx->map, mode_bits->offset, mode_bits->mask,
++	pr_emerg("wawa restart: 8 writing reset register 0x%x mask 0x%x\n",
++		 mode_bits->offset, mode_bits->mask);
++	regmap_write_bits(ctx->map, mode_bits->offset, mode_bits->mask,
+ 			   mode_bits->value);
+ 
+ 	mdelay(1000);
+@@ -113,6 +257,30 @@ static int syscon_reboot_probe(struct platform_device *pdev)
+ 		}
+ 	}
+ 
++	if (!of_property_read_u32(pdev->dev.of_node, "wawaos,fallback-ms",
++				  &ctx->fallback_ms) && ctx->fallback_ms) {
++		hrtimer_setup(&ctx->fallback, syscon_reboot_fallback,
++			      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
++	}
++	ctx->reboot_nb.notifier_call = syscon_reboot_notify;
++	register_reboot_notifier(&ctx->reboot_nb);
++
++	ctx->exynos_dfd = of_property_read_bool(pdev->dev.of_node,
++						"wawaos,exynos-dfd-reset-fix");
++	if (ctx->exynos_dfd) {
++		u32 seq = 0;
++
++		regmap_read(ctx->map, E_PMU_RESET_SEQ_CONFIG, &seq);
++		dev_info(dev, "wawa: PMU reset sequencer config at boot = 0x%x\n", seq);
++	}
++
++	ctx->samsung_inform = of_property_read_bool(pdev->dev.of_node,
++						    "wawaos,samsung-inform");
++	if (of_property_read_bool(pdev->dev.of_node, "wawaos,early-reset"))
++		devm_register_sys_off_handler(dev, SYS_OFF_MODE_RESTART_PREPARE,
++					      SYS_OFF_PRIO_DEFAULT,
++					      syscon_reboot_early, ctx);
++
+ 	ctx->restart_handler.notifier_call = syscon_restart_handle;
+ 	ctx->restart_handler.priority = priority;
+ 	err = register_restart_handler(&ctx->restart_handler);
+diff --git a/kernel/reboot.c b/kernel/reboot.c
+index 5b9691f45..aa1dc569b 100644
+--- a/kernel/reboot.c
++++ b/kernel/reboot.c
+@@ -10,6 +10,7 @@
+ #include <linux/atomic.h>
+ #include <linux/console.h>
+ #include <linux/ctype.h>
++#include <linux/delay.h>
+ #include <linux/export.h>
+ #include <linux/kexec.h>
+ #include <linux/kmod.h>
+@@ -296,10 +297,20 @@ static void do_kernel_restart_prepare(void)
+  */
+ void kernel_restart(char *cmd)
+ {
++	/* WawaOS: step markers to find where a restart freezes */
++	pr_emerg("wawa restart: 1 shutting down devices\n");
++	msleep(50); 	/* WawaOS: let the CACHE logger save this line */
+ 	kernel_restart_prepare(cmd);
++	pr_emerg("wawa restart: 2 devices done\n");
++	msleep(50); 	/* WawaOS: let the CACHE logger save this line */
+ 	do_kernel_restart_prepare();
++	pr_emerg("wawa restart: 3 moving to boot cpu\n");
++	msleep(250);	/* WawaOS: let the CACHE logger save this line */
+ 	migrate_to_reboot_cpu();
++	pr_emerg("wawa restart: 4 syscore shutdown\n");
++	msleep(250);	/* WawaOS: let the CACHE logger save this line */
+ 	syscore_shutdown();
++	pr_emerg("wawa restart: 5 syscore done\n");
+ 	if (!cmd)
+ 		pr_emerg("Restarting system\n");
+ 	else
+@@ -714,9 +725,17 @@ EXPORT_SYMBOL_GPL(kernel_can_power_off);
+  */
+ void kernel_power_off(void)
+ {
++	pr_emerg("wawa poweroff: 1 shutting down devices\n");
++	msleep(250);	/* WawaOS: let the CACHE logger save this line */
+ 	kernel_shutdown_prepare(SYSTEM_POWER_OFF);
++	pr_emerg("wawa poweroff: 2 devices done\n");
++	msleep(250);	/* WawaOS: let the CACHE logger save this line */
+ 	do_kernel_power_off_prepare();
++	pr_emerg("wawa poweroff: 3 moving to boot cpu\n");
++	msleep(250);	/* WawaOS: let the CACHE logger save this line */
+ 	migrate_to_reboot_cpu();
++	pr_emerg("wawa poweroff: 4 syscore shutdown\n");
++	msleep(250);	/* WawaOS: let the CACHE logger save this line */
+ 	syscore_shutdown();
+ 	pr_emerg("Power down\n");
+ 	pr_flush(1000, true);
