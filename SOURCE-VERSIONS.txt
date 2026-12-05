@@ -4,4 +4,4 @@ Linux:      Linux version 7.3.0-wawaos-dirty (root@vm) (Ubuntu clang version 18.
 uniLoader:  https://github.com/ivoszbg/uniLoader commit 0bd1dd1b55420bebf6ddf24a4e46b16372ae53fb
             unmodified; build options: dreamlte_defconfig, then
             CONFIG_SIMPLE_FB off and CONFIG_LOGLEVEL=0
-Release zip sha256: 8c6ed088d10fb205f16734406be7b69718640f74779a1e31c1c6e94f62d6d39c
+Release zip sha256: 15eb2d7601f67e11d6c34d99744c0c4b8b1324a6c0529420d5527148e779d0b8
