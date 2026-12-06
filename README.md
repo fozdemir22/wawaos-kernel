@@ -1,5 +1,7 @@
 # WawaOS kernel for the Samsung Galaxy S8 (SM-G950F)
 
+Website: https://wawa-ai.com/wawaos
+
 This is the Linux kernel source of **WawaOS**, an independent operating system
 for the Exynos Galaxy S8 (`dreamlte`, Exynos 8895). It is mainline Linux 7.3
 plus the patches in this repository. No Android, no Samsung kernel.
