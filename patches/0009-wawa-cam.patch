@@ -8,10 +8,10 @@ diff --git a/drivers/soc/samsung/Makefile b/drivers/soc/samsung/Makefile
 +obj-$(CONFIG_ARCH_EXYNOS)	+= wawa-cam.o
 diff --git a/drivers/soc/samsung/wawa-cam.c b/drivers/soc/samsung/wawa-cam.c
 new file mode 100644
-index 0000000..00f1213
+index 0000000..adf1fc0
 --- /dev/null
 +++ b/drivers/soc/samsung/wawa-cam.c
-@@ -0,0 +1,3497 @@
+@@ -0,0 +1,3554 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * wawa-cam: Galaxy S8 cameras for WawaOS.
@@ -184,6 +184,57 @@ index 0000000..00f1213
 +	return i2c_transfer(c->pmic, &m, 1) == 1 ? 0 : -EIO;
 +}
 +
++/* read only: all S2MPB02 registers into the report and the kernel log, for
++ * the case where no sensor answers although the supplies were switched on */
++static void pb02_dump(struct wcam *c, const char *why)
++{
++	char line[200];
++	for (int r0 = 0; r0 < 0x40; r0 += 16) {
++		int n = snprintf(line, sizeof(line), "S2MPB02 %02x:", r0);
++		for (int r = r0; r < r0 + 16; r++) {
++			u8 v = 0;
++			if (pb02_read(c, r, &v))
++				n += snprintf(line + n, sizeof(line) - n, " --");
++			else
++				n += snprintf(line + n, sizeof(line) - n, " %02x", v);
++		}
++		dev_info(c->dev, "%s (%s)\n", line, why);
++		rep(c, "%s", line);
++	}
++}
++
++/* S2MPB02 BUCK1 (1.3 V) and the buck-boost feed the camera LDOs; Samsung's
++ * device tree has both "always-on, boot-on". After a start from the
++ * off-mode charging screen the bootloader leaves both off and BUCK1 at
++ * 1.6 V (2026-12-06, boot.log dumps: 0x0B 0x58, 0x0C 0xC0, 0x0F 0x58 vs
++ * 0xD8 0x90 0xD8 on a normal boot), so no camera supply had any input and
++ * no sensor answered. Put back to the normal-boot values, only where they
++ * differ; every write logged. Approved by the developer 2026-12-06. */
++static void pb02_main_supplies(struct wcam *c)
++{
++	static const struct { u8 reg, val; const char *what; } t[] = {
++		{ 0x0C, 0x90, "BUCK1 voltage 1.3 V" },
++		{ 0x0B, 0xD8, "BUCK1 on" },
++		{ 0x0F, 0xD8, "buck-boost on" },
++	};
++	for (int i = 0; i < ARRAY_SIZE(t); i++) {
++		u8 v;
++		if (pb02_read(c, t[i].reg, &v))
++			continue;
++		if (v == t[i].val)
++			continue;
++		int ret = pb02_write(c, t[i].reg, t[i].val);
++		dev_info(c->dev, "S2MPB02 %s: reg 0x%02x 0x%02x -> 0x%02x%s (left wrong by a charging-screen start)\n",
++			 t[i].what, t[i].reg, v, t[i].val, ret ? " WRITE FAILED" : "");
++		rep(c, "S2MPB02 %s: reg 0x%02x 0x%02x -> 0x%02x%s (left wrong by a charging-screen start)",
++		    t[i].what, t[i].reg, v, t[i].val, ret ? " WRITE FAILED" : "");
++		if (i == 0)
++			usleep_range(100, 200);
++		else
++			usleep_range(1000, 1200);    /* soft start before the LDOs */
++	}
++}
++
 +/* one S2MPB02 LDO at its vendor voltage, on or off (logged) */
 +static int ldo_set(struct wcam *c, const char *name, int n, int uv, int on)
 +{
@@ -274,6 +325,7 @@ index 0000000..00f1213
 +	if (c->front_powered)
 +		return 0;
 +	gpiod_set_value_cansleep(c->front_rst, 0);
++	pb02_main_supplies(c);
 +	ret = ldo_set(c, "VDD_VTCAM_AF_2.8V", 16, 2800000, 1) ||
 +	      ldo_set(c, "VDDA_2.9V_VT", 13, 2800000, 1) ||
 +	      ldo_set(c, "VDDIO_1.8V_VT", 6, 1800000, 1) ||
@@ -2048,6 +2100,7 @@ index 0000000..00f1213
 +	gpiod_set_value_cansleep(c->rear_rst, 0);
 +	gpiod_set_value_cansleep(c->comp_rst, 0);
 +	gpiod_set_value_cansleep(c->ois_rst, 0);
++	pb02_main_supplies(c);
 +	c->rear_powered = 1;                  /* from here a failure powers off again */
 +	ret = clk_set_rate(c->mclk0, 26000000);
 +	if (!ret)
@@ -2116,6 +2169,8 @@ index 0000000..00f1213
 +		rep(c, "companion 73C3: no answer at 0x%02x", C3_ADDR);
 +	else
 +		rep(c, "companion: id 0x%04x at 0x%02x (73C3 = 0x73c3)", comp, C3_ADDR);
++	if (!c->rear_chip && comp != 0x73C3)
++		pb02_dump(c, "nothing answered on the rear bus, supplies on");
 +	return c->rear_chip && comp == 0x73C3 ? 0 : -ENODEV;
 +}
 +
@@ -3178,9 +3233,11 @@ index 0000000..00f1213
 +	struct wcam *c = container_of(w, struct wcam, boot_probe.work);
 +
 +	mutex_lock(&c->lock);
-+	if (front_power_on(c) == 0)
++	if (front_power_on(c) == 0) {
 +		front_identify(c);
-+	else
++		pb02_dump(c, c->front_chip == 0x3081 ? "boot check, front sensor answered, supplies on" :
++			  "boot check, front sensor did NOT answer, supplies on");
++	} else
 +		snprintf(c->front_id, sizeof(c->front_id), "power on failed");
 +	front_power_off(c);
 +	dev_info(c->dev, "front camera: %s\n", c->front_id);
