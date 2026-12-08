@@ -7,7 +7,8 @@ for the Exynos Galaxy S8 (`dreamlte`, Exynos 8895). It is mainline Linux 7.3
 plus the patches in this repository. No Android, no Samsung kernel.
 
 WawaOS itself (the user interface) is released as a TWRP-flashable zip in
-this repository's [Releases](https://github.com/fozdemir22/wawaos-kernel/releases). XDA thread: coming soon.
+this repository's [Releases](https://github.com/fozdemir22/wawaos-kernel/releases). XDA thread:
+[WawaOS on XDA](https://xdaforums.com/t/rom-beta-g950f-wawaos-independent-os-on-mainline-linux-7-3.4811661/).
 This repository is the kernel part, published under the
 GPL-2.0 like Linux itself.
 
@@ -26,7 +27,12 @@ GPL-2.0 like Linux itself.
 | `patches/0006-wawa-abox-playback.patch` | ABOX audio DSP playback, earpiece + loudspeaker |
 | `patches/0007-wawa-g3d-panfrost.patch` | Mali-G71 power domain + clock/voltage scaling for Panfrost |
 | `patches/0008-wawa-scanout.patch` | Display memory as dma-buf + double buffering (page flip) |
-| `patches/0009-wawa-cam.patch` | Front (3H1) and rear (S5K2L2/IMX333 + 73C3 companion) camera |
+| `patches/0009-wawa-cam.patch` | Front (3H1) and rear (S5K2L2/IMX333 + 73C3 companion) camera, 1080p60 video capture |
+| `patches/0010-wawa-mfc-v11.patch` | MFC v11 hardware video codec in mainline `s5p-mfc` (H.264 encoder) + its power domain |
+| `patches/0011-wawa-usb.patch` | USB device mode (DWC3 + USB PHY) for MTP file transfer |
+| `patches/0012-wawa-mfc-v11-decoder.patch` | MFC v11 H.264 decoder (video playback) |
+| `patches/0013-wawa-mfc-v11-close.patch` | MFC v11: close the decoder cleanly between videos |
+| `patches/0014-wawa-mfc-v11-keep-alive.patch` | MFC v11: start the codec once and keep it running (fixes crashes when it was restarted) |
 | `dts/wawaos-dreamlte.dts` | Device tree: mainline `exynos8895-dreamlte` + WawaOS nodes |
 | `config/wawaos.config` | Kernel options, merged on top of arm64 `defconfig` |
 | `build-kernel.sh` | Builds `Image` and `dreamlte.dtb` |
@@ -71,8 +77,8 @@ WawaOS uses uniLoader **unmodified**, built with its own README commands:
 
 The kernel loads proprietary firmware from `/system/lib/firmware`
 (`calliope_*.bin` for audio, `brcm/brcmfmac4361*-pcie.*` for Wi-Fi,
-`camera/companion_fw_*_3h1.bin` for the rear camera). It is **not** in this
-repository. The WawaOS installer copies it from the phone's own Samsung
+`camera/companion_fw_*_3h1.bin` for the rear camera, `mfc_fw.bin` for the
+video codec). It is **not** in this repository. The WawaOS installer copies it from the phone's own Samsung
 firmware.
 
 ## Credits

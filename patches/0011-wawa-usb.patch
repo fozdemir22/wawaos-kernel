@@ -1,0 +1,545 @@
+diff --git a/drivers/firmware/samsung/exynos-acpm.c b/drivers/firmware/samsung/exynos-acpm.c
+index faab9bd33..cbcf5f449 100644
+--- a/drivers/firmware/samsung/exynos-acpm.c
++++ b/drivers/firmware/samsung/exynos-acpm.c
+@@ -726,6 +726,8 @@ static ssize_t wawa_pmic_show(struct device *dev, struct device_attribute *attr,
+ 	struct acpm_info *acpm = dev_get_drvdata(dev);
+ 	static const struct { u8 type, reg; const char *name; } regs[] = {
+ 		{ WAWA_S2MPS17_PMIC, 0x00, "PMIC_ID" },
++		{ WAWA_S2MPS17_PMIC, 0x42, "L6CTRL (USB HS 3.3V)" },
++		{ WAWA_S2MPS17_PMIC, 0x47, "L10CTRL (USB SS 0.85V)" },
+ 		{ WAWA_S2MPS17_PMIC, 0x5B, "L30CTRL" },
+ 		{ WAWA_S2MPS17_PMIC, 0x5C, "L31CTRL" },
+ 		{ WAWA_S2MPS17_PMIC, 0x5D, "L32CTRL (codec 1.8V)" },
+diff --git a/drivers/soc/samsung/Makefile b/drivers/soc/samsung/Makefile
+index 2430837c8..30e8a056b 100644
+--- a/drivers/soc/samsung/Makefile
++++ b/drivers/soc/samsung/Makefile
+@@ -19,3 +19,4 @@ obj-$(CONFIG_ARCH_EXYNOS)	+= wawa-g3d.o
+ obj-$(CONFIG_ARCH_EXYNOS)	+= wawa-scanout.o
+ obj-$(CONFIG_ARCH_EXYNOS)	+= wawa-cam.o
+ obj-$(CONFIG_ARCH_EXYNOS)	+= wawa-mfc.o
++obj-$(CONFIG_ARCH_EXYNOS)	+= wawa-usbphy.o
+diff --git a/drivers/soc/samsung/wawa-usbphy.c b/drivers/soc/samsung/wawa-usbphy.c
+new file mode 100755
+index 000000000..21e850d2c
+--- /dev/null
++++ b/drivers/soc/samsung/wawa-usbphy.c
+@@ -0,0 +1,517 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * WawaOS: Exynos 8895 USB 3.0 DRD PHY (Samsung "USBCON" combo PHY), as a
++ * generic PHY for the mainline DWC3 controller in device (gadget) mode.
++ *
++ * A port of the parts of Samsung's 4.4 kernel for the S8 (universal8895)
++ * that the S8 runs in device mode:
++ *  - drivers/phy/phy-exynos-usbdrd.c, TYPE_EXYNOS8895: CAL version
++ *    EXYNOS_USBCON_VER_01_1_1, refsel USBPHY_REFSEL_CLKCORE, refclk from the
++ *    26 MHz crystal (EXYNOS_FSEL_26MHZ = 0x82 = USBPHY_REFCLK_DIFF_26MHZ),
++ *    used_phy_port 0, use_io_for_ovc false, common_block_disable false,
++ *    is_not_vbus_pad (VBUS is forced valid: there is no VBUS pad).
++ *    power_on: PMU USBDEV_PHY_CONTROL (PMU + 0x704) bit 0 = 1 (isolation off).
++ *    init: refclk change (exynos8895.dtsi usbphy-refclk: 0x10E50070 + 0xC,
++ *    mask/value 0x1000000), clocks, samsung_exynos_cal_usb3phy_enable().
++ *    tune (device mode, dreamlte has use_additional_tuning):
++ *    samsung_exynos_cal_usb3phy_tune_dev() with exynos_usbdrd_fill_hstune /
++ *    set_hstune(DEV) and fill_sstune / set_sstune(DEV) values.
++ *  - drivers/phy/phy-samsung-usb3-cal.c / .h: register layout and sequence.
++ * Not ported: the SS CR-port writes of late_enable (we run high-speed only:
++ * maximum-speed = "high-speed" in the DT), OTP tuning, DP alt mode, Type-C
++ * orientation (only the SS lanes are muxed; HS always uses port 0).
++ * Every register write is logged (old -> new) to the kernel log (boot.log),
++ * and /sys/bus/platform/devices/10e00000.usb-phy/status dumps the registers.
++ */
++#include <linux/clk.h>
++#include <linux/clk-provider.h>
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/phy/phy.h>
++#include <linux/platform_device.h>
++
++/* phy-samsung-usb3-cal.h */
++#define LINKSYSTEM	0x04
++#define  LS_LINK_SW_RESET	BIT(28)
++#define  LS_XHCI_VERSION_CTRL	BIT(27)
++#define  LS_FLADJ_MASK		(0x3f << 1)
++#define  LS_FLADJ(x)		((x) << 1)
++#define  LS_FORCE_BVALID	BIT(7)
++#define  LS_FORCE_VBUSVALID	BIT(8)
++#define PHYUTMI		0x08
++#define  UTMI_VBUSVLDEXTSEL	BIT(10)
++#define  UTMI_VBUSVLDEXT	BIT(9)
++#define  UTMI_OTGDISABLE	BIT(6)
++#define  UTMI_IDPULLUP		BIT(5)
++#define  UTMI_DRVVBUS		BIT(4)
++#define  UTMI_DPPULLDOWN	BIT(3)
++#define  UTMI_DMPULLDOWN	BIT(2)
++#define  UTMI_FORCESUSPEND	BIT(1)
++#define  UTMI_FORCESLEEP	BIT(0)
++#define PHYPIPE		0x0c
++#define  PIPE_PHY_CLOCK_SEL	BIT(4)
++#define PHYCLKRST	0x10
++#define  CR_EN_UTMISUSPEND	BIT(31)
++#define  CR_SSC_REFCLKSEL_MASK	(0xff << 23)
++#define  CR_SSC_REFCLKSEL(x)	((x) << 23)
++#define  CR_SSC_RANGE_MASK	(0x3 << 21)
++#define  CR_SSC_RANGE(x)	((x) << 21)
++#define  CR_SSC_EN		BIT(20)
++#define  CR_REF_SSP_EN		BIT(19)
++#define  CR_REF_CLKDIV2		BIT(18)
++#define  CR_MPLL_MULT_MASK	(0x7f << 11)
++#define  CR_MPLL_MULT(x)	((x) << 11)
++#define  CR_FSEL_MASK		(0x3f << 5)
++#define  CR_FSEL(x)		((x) << 5)
++#define  CR_RETENABLEN		BIT(4)
++#define  CR_REFCLKSEL_MASK	(0x3 << 2)
++#define  CR_REFCLKSEL(x)	((x) << 2)
++#define  CR_PORTRESET		BIT(1)
++#define  CR_COMMONONN		BIT(0)
++#define PHYREG0		0x14
++#define PHYPARAM0	0x1c
++#define  P0_REF_USE_PAD		BIT(31)
++#define PHYPARAM1	0x20
++#define PHYTEST		0x28
++#define  TEST_POWERDOWN_SSP	BIT(3)
++#define  TEST_POWERDOWN_HSP	BIT(2)
++#define PHYRESUME	0x34
++#define  RES_DIS_LINKGATE_QACT	BIT(13)
++#define  RES_DIS_ID0_QACT	BIT(12)
++#define  RES_DIS_VBUSVALID_QACT	BIT(11)
++#define  RES_DIS_BVALID_QACT	BIT(10)
++#define  RES_FORCE_QACT		BIT(9)
++#define PHYPCSVAL	0x3c
++#define LINKPORT	0x44
++#define  LP_HOST_U3_PORT_DISABLE	BIT(8)
++#define  LP_OVCR_U3_SEL		BIT(3)
++#define  LP_OVCR_U2_SEL		BIT(2)
++#define PHYPARAM2	0x50
++#define PHYSELECTION	0x6c
++#define  SEL_PIPE_CLK		BIT(3)
++#define  SEL_PIPE		BIT(1)
++
++/* phy-samsung-usb-cal.h / phy-exynos-usbdrd.c for TYPE_EXYNOS8895 */
++#define REFSEL_CLKCORE		0x2
++#define REFCLK_DIFF_26MHZ	0x82
++#define PMU_PHY_ENABLE		BIT(0)	/* EXYNOS5_PHY_ENABLE in USBDEV_PHY_CONTROL */
++
++/* CMU_FSYS0 (0x11000000) and CMU_TOP (0x15A80000) registers, logged only */
++static const struct { u16 off; const char *name; } fsys0_regs[] = {
++	{ 0x0180, "MUX USBDRD30_USER" },
++	{ 0x2040, "LHM_AXI_D_USBTV" },
++	{ 0x2078, "USB30DRD_ACLK" },
++	{ 0x207c, "USB30DRD_REF_CLK" },
++	{ 0x2080, "USB30DRD_SUSPEND_CLK" },
++	{ 0x3044, "QCH USB30DRD_LINK" },
++};
++
++struct wusb {
++	struct device *dev;
++	void __iomem *base;		/* USBCON (after the version word, see below) */
++	void __iomem *raw;		/* 0x10E00000 as mapped */
++	void __iomem *base2;		/* second USBCON (SS lanes of the other orientation) */
++	void __iomem *refclk;
++	void __iomem *pmu;
++	void __iomem *cmu;
++	void __iomem *top;
++	struct clk_bulk_data *clks;
++	int nclks;
++	struct mutex lock;
++	u32 hw_version;
++	bool version_read;
++	int inits, powered;
++};
++
++static u32 wr(struct wusb *u, void __iomem *base, u32 off, u32 val, const char *name)
++{
++	u32 old = readl(base + off);
++
++	writel(val, base + off);
++	dev_info(u->dev, "  %-12s +0x%02x 0x%08x -> 0x%08x (reads 0x%08x)\n",
++		 name, off, old, val, readl(base + off));
++	return val;
++}
++
++static void wusb_log_clocks(struct wusb *u, const char *when)
++{
++	int i;
++
++	if (u->top)
++		dev_info(u->dev, "%s: CMU_TOP FSYS0_USBDRD30 mux 0x%08x div 0x%08x gate 0x%08x (Samsung: mux 1, div 7 -> 66.6 MHz)\n",
++			 when, readl(u->top + 0x1068), readl(u->top + 0x1864), readl(u->top + 0x206c));
++	if (u->cmu)
++		for (i = 0; i < ARRAY_SIZE(fsys0_regs); i++)
++			dev_info(u->dev, "%s: CMU_FSYS0 0x%04x %-22s 0x%08x\n", when,
++				 fsys0_regs[i].off, fsys0_regs[i].name, readl(u->cmu + fsys0_regs[i].off));
++	for (i = 0; i < u->nclks; i++)
++		dev_info(u->dev, "%s: clock %-28s %lu Hz%s\n", when, u->clks[i].id,
++			 clk_get_rate(u->clks[i].clk), __clk_is_enabled(u->clks[i].clk) ? " (on)" : "");
++}
++
++/* exynos_cal_usbphy_q_ch(regs_base, 1) */
++static void wusb_q_ch(struct wusb *u)
++{
++	void __iomem *b = u->base;
++	u32 r;
++
++	r = readl(b + PHYRESUME);
++	r |= RES_DIS_ID0_QACT | RES_DIS_VBUSVALID_QACT | RES_DIS_BVALID_QACT | RES_DIS_LINKGATE_QACT;
++	r &= ~RES_FORCE_QACT;
++	udelay(500);
++	wr(u, b, PHYRESUME, r, "PHYRESUME");
++	udelay(500);
++	r = readl(b + PHYRESUME) | RES_FORCE_QACT;
++	udelay(500);
++	wr(u, b, PHYRESUME, r, "PHYRESUME");
++
++	r = readl(b + LINKSYSTEM) | LS_LINK_SW_RESET;
++	wr(u, b, LINKSYSTEM, r, "LINKSYSTEM");
++	udelay(10);
++	r &= ~LS_LINK_SW_RESET;
++	wr(u, b, LINKSYSTEM, r, "LINKSYSTEM");
++}
++
++/* exynos_cal_ss_enable(info, &phyclkrst, 0) for VER_01_1_1, refclk 26 MHz,
++ * ss_tune->enable_ssc = 1, ssc_range = 0 */
++static u32 wusb_ss_enable(struct wusb *u, u32 c)
++{
++	void __iomem *b = u->base;
++	u32 p0, reg0;
++
++	/* common block enabled in suspend (VER >= 01_0_1: COMMONONN = 0) */
++	c &= ~CR_COMMONONN;
++	c &= ~CR_EN_UTMISUSPEND;
++	c |= CR_RETENABLEN;
++	c |= CR_REF_SSP_EN;
++
++	p0 = readl(u->base + PHYPARAM0) & ~P0_REF_USE_PAD;	/* refsel is not DIFF_PAD */
++	wr(u, b, PHYPARAM0, p0, "PHYPARAM0");
++
++	reg0 = readl(b + PHYREG0);
++	/* USBPHY_REFCLK_DIFF_26MHZ: MPLL x0x60, no CLKDIV2; VER_01_1_1 puts the
++	 * SSC ref clock select in PHYCLKRST (Samsung writes 0x108 into an 8-bit
++	 * field; the 9th bit lands on bit 31 exactly as in Samsung's code) */
++	c &= ~CR_MPLL_MULT_MASK;
++	c |= CR_MPLL_MULT(0x60);
++	c &= ~CR_REF_CLKDIV2;
++	c &= ~CR_SSC_REFCLKSEL_MASK;
++	c |= CR_SSC_REFCLKSEL(0x108);
++	/* SSC on, range 0 */
++	c |= CR_SSC_EN;
++	c &= ~CR_SSC_RANGE_MASK;
++	c |= CR_SSC_RANGE(0);
++
++	wr(u, b, PHYPIPE, readl(b + PHYPIPE) | PIPE_PHY_CLOCK_SEL, "PHYPIPE");
++	wr(u, b, PHYREG0, reg0, "PHYREG0");
++	return c;
++}
++
++/* exynos_cal_ss_power_down(info, 1) for VER_01_1_1, used_phy_port 0, without
++ * USB_MUX_UTMI_ENABLE */
++static void wusb_ss_power_up(struct wusb *u)
++{
++	u32 t, t2;
++
++	t = readl(u->base + PHYTEST) & ~(TEST_POWERDOWN_HSP | TEST_POWERDOWN_SSP);
++	wr(u, u->base, PHYTEST, t, "PHYTEST");
++	if (u->base2) {
++		t2 = readl(u->base2 + PHYTEST) & ~(TEST_POWERDOWN_HSP | TEST_POWERDOWN_SSP);
++		wr(u, u->base2, PHYTEST, t2, "PHYTEST(2)");
++		udelay(1000);
++		/* port 0 in use: power the second PHY down again, force its HS to sleep */
++		t2 |= TEST_POWERDOWN_SSP | TEST_POWERDOWN_HSP;
++		wr(u, u->base2, PHYTEST, t2, "PHYTEST(2)");
++		wr(u, u->base2, PHYUTMI, readl(u->base2 + PHYUTMI) | UTMI_FORCESLEEP | UTMI_FORCESUSPEND,
++		   "PHYUTMI(2)");
++	}
++}
++
++/* samsung_exynos_cal_usb3phy_enable() */
++static void wusb_cal_enable(struct wusb *u)
++{
++	void __iomem *b;
++	u32 c, utmi, lp, sel;
++
++	if (!u->version_read) {
++		/* the CAL reads a version word at offset 0; when it is not zero the
++		 * USBCON registers start 4 bytes later (on both PHYs) */
++		u->hw_version = readl(u->raw);
++		u->version_read = true;
++		dev_info(u->dev, "USBCON version word 0x%08x -> registers at +%d\n",
++			 u->hw_version, u->hw_version ? 4 : 0);
++		if (u->hw_version) {
++			u->base = u->raw + 4;
++			if (u->base2)
++				u->base2 += 4;
++		}
++	}
++	b = u->base;
++
++	dev_info(u->dev, "CAL enable (VER_01_1_1, CLKCORE, 26 MHz, port 0, VBUS forced)\n");
++	wusb_q_ch(u);
++
++	sel = readl(b + PHYSELECTION) & ~(SEL_PIPE | SEL_PIPE_CLK);
++	wr(u, b, PHYSELECTION, sel, "PHYSELECTION");
++
++	c = readl(b + PHYCLKRST);
++	c |= CR_PORTRESET;
++	c &= ~CR_REFCLKSEL_MASK;
++	c |= CR_REFCLKSEL(REFSEL_CLKCORE);
++	c &= ~CR_FSEL_MASK;
++	c |= CR_FSEL(REFCLK_DIFF_26MHZ & 0x3f);
++	c = wusb_ss_enable(u, c);
++
++	wr(u, b, PHYCLKRST, c, "PHYCLKRST");
++	udelay(10);
++	c &= ~CR_PORTRESET;
++	wr(u, b, PHYCLKRST, c, "PHYCLKRST");
++
++	wusb_ss_power_up(u);
++	udelay(500);
++
++	utmi = readl(b + PHYUTMI);
++	utmi &= ~(UTMI_FORCESLEEP | UTMI_FORCESUSPEND);
++	utmi &= ~(UTMI_DMPULLDOWN | UTMI_DPPULLDOWN);
++	/* no VBUS pad: force VBUS valid / B-session valid */
++	wr(u, b, LINKSYSTEM, readl(b + LINKSYSTEM) | LS_FORCE_BVALID | LS_FORCE_VBUSVALID, "LINKSYSTEM");
++	utmi |= UTMI_VBUSVLDEXTSEL | UTMI_VBUSVLDEXT;
++	utmi &= ~UTMI_DRVVBUS;
++	utmi |= UTMI_OTGDISABLE;
++	wr(u, b, PHYUTMI, utmi, "PHYUTMI");
++
++	lp = readl(b + LINKPORT);
++	lp |= LP_OVCR_U3_SEL | LP_OVCR_U2_SEL;		/* use_io_for_ovc = false */
++	lp &= ~LP_HOST_U3_PORT_DISABLE;
++	wr(u, b, LINKPORT, lp, "LINKPORT");
++}
++
++/* samsung_exynos_cal_usb3phy_tune_dev() with the S8's device-mode values */
++static void wusb_tune_dev(struct wusb *u)
++{
++	void __iomem *b = u->base;
++	u32 r;
++
++	r = readl(b + LINKSYSTEM);
++	r &= ~LS_FLADJ_MASK;
++	r |= LS_FLADJ(0x20) | LS_XHCI_VERSION_CTRL;
++	wr(u, b, LINKSYSTEM, r, "LINKSYSTEM");
++
++	/* HS: fill_hstune(8895) then set_hstune(DEV): tx_vref 0xc, tx_rise 1,
++	 * tx_res 3, pre_emp_plus 0, tx_pre_emp 3, tx_hsxv 3, tx_fsls 3,
++	 * rx_sqrx 4, otg 3, compdis 2 */
++	r = readl(b + PHYPARAM0);
++	r &= ~((0xf << 22) | (0x3 << 20) | (0x3 << 18) | BIT(17) | (0x3 << 15) |
++	       (0x3 << 13) | (0xf << 9) | (0x7 << 6) | (0x7 << 3) | 0x7);
++	r |= (0xc << 22) | (1 << 20) | (3 << 18) | (3 << 15) | (3 << 13) |
++	     (3 << 9) | (4 << 6) | (3 << 3) | 2;
++	wr(u, b, PHYPARAM0, r, "PHYPARAM0");
++
++	/* SS: fill_sstune(8895) then set_sstune(DEV): swing_full 0x7f,
++	 * deemph 3.5 dB 0x16, vboost 6, los_bias 5, los_mask_val 0x104 */
++	r = readl(b + PHYPARAM1);
++	r &= ~((0x7f << 12) | 0x3f);
++	r |= (0x7f << 12) | 0x16;
++	wr(u, b, PHYPARAM1, r, "PHYPARAM1");
++	r = readl(b + PHYPARAM2);
++	r &= ~((0x7 << 4) | 0x7);
++	r |= (6 << 4) | 5;
++	wr(u, b, PHYPARAM2, r, "PHYPARAM2");
++	r = readl(b + PHYPCSVAL);
++	r &= ~0x3ff;
++	r |= 0x104;
++	wr(u, b, PHYPCSVAL, r, "PHYPCSVAL");
++}
++
++/* samsung_exynos_cal_usb3phy_disable() */
++static void wusb_cal_disable(struct wusb *u)
++{
++	void __iomem *b = u->base;
++	u32 c, utmi, r;
++
++	dev_info(u->dev, "CAL disable\n");
++	c = readl(b + PHYCLKRST);
++	c |= CR_EN_UTMISUSPEND | CR_COMMONONN | CR_RETENABLEN;
++	c &= ~(CR_REF_SSP_EN | CR_SSC_EN);
++	c &= ~CR_REFCLKSEL_MASK;
++	c |= CR_REFCLKSEL(REFSEL_CLKCORE);
++	c &= ~CR_FSEL_MASK;
++	c |= CR_FSEL(REFCLK_DIFF_26MHZ & 0x3f);
++	wr(u, b, PHYCLKRST, c, "PHYCLKRST");
++
++	utmi = readl(b + PHYUTMI);
++	utmi &= ~(UTMI_IDPULLUP | UTMI_DRVVBUS | UTMI_VBUSVLDEXTSEL | UTMI_VBUSVLDEXT);
++	utmi |= UTMI_FORCESUSPEND | UTMI_FORCESLEEP;
++	wr(u, b, PHYUTMI, utmi, "PHYUTMI");
++
++	wr(u, b, PHYTEST, readl(b + PHYTEST) | TEST_POWERDOWN_HSP | TEST_POWERDOWN_SSP, "PHYTEST");
++
++	wr(u, b, LINKSYSTEM, readl(b + LINKSYSTEM) & ~(LS_FORCE_BVALID | LS_FORCE_VBUSVALID), "LINKSYSTEM");
++
++	r = readl(b + PHYRESUME);
++	r &= ~RES_FORCE_QACT;
++	r |= RES_DIS_ID0_QACT | RES_DIS_VBUSVALID_QACT | RES_DIS_BVALID_QACT | RES_DIS_LINKGATE_QACT;
++	wr(u, b, PHYRESUME, r, "PHYRESUME");
++}
++
++static int wusb_power_on(struct phy *phy)
++{
++	struct wusb *u = phy_get_drvdata(phy);
++
++	mutex_lock(&u->lock);
++	dev_info(u->dev, "power on: PMU USBDEV_PHY_CONTROL (isolation off)\n");
++	wr(u, u->pmu, 0, readl(u->pmu) | PMU_PHY_ENABLE, "PMU 0x704");
++	u->powered = 1;
++	mutex_unlock(&u->lock);
++	return 0;
++}
++
++static int wusb_power_off(struct phy *phy)
++{
++	struct wusb *u = phy_get_drvdata(phy);
++
++	mutex_lock(&u->lock);
++	dev_info(u->dev, "power off: PMU USBDEV_PHY_CONTROL (isolation on)\n");
++	wr(u, u->pmu, 0, readl(u->pmu) & ~PMU_PHY_ENABLE, "PMU 0x704");
++	u->powered = 0;
++	mutex_unlock(&u->lock);
++	return 0;
++}
++
++static int wusb_init(struct phy *phy)
++{
++	struct wusb *u = phy_get_drvdata(phy);
++	int ret;
++
++	mutex_lock(&u->lock);
++	u->inits++;
++	dev_info(u->dev, "init #%d\n", u->inits);
++	if (u->refclk)
++		wr(u, u->refclk, 0xc, (readl(u->refclk + 0xc) & ~0x1000000) | 0x1000000, "REFCLK");
++	ret = clk_bulk_prepare_enable(u->nclks, u->clks);
++	if (ret) {
++		dev_err(u->dev, "clocks: %d\n", ret);
++		mutex_unlock(&u->lock);
++		return ret;
++	}
++	wusb_log_clocks(u, "init");
++	wusb_cal_enable(u);
++	wusb_tune_dev(u);
++	mutex_unlock(&u->lock);
++	return 0;
++}
++
++static int wusb_exit(struct phy *phy)
++{
++	struct wusb *u = phy_get_drvdata(phy);
++
++	mutex_lock(&u->lock);
++	wusb_cal_disable(u);
++	clk_bulk_disable_unprepare(u->nclks, u->clks);
++	mutex_unlock(&u->lock);
++	return 0;
++}
++
++static const struct phy_ops wusb_ops = {
++	.init		= wusb_init,
++	.exit		= wusb_exit,
++	.power_on	= wusb_power_on,
++	.power_off	= wusb_power_off,
++	.owner		= THIS_MODULE,
++};
++
++/* /sys/bus/platform/devices/10e00000.usb-phy/status (read only) */
++static ssize_t status_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct wusb *u = dev_get_drvdata(dev);
++	static const struct { u16 off; const char *name; } r[] = {
++		{ LINKSYSTEM, "LINKSYSTEM" }, { PHYUTMI, "PHYUTMI" }, { PHYPIPE, "PHYPIPE" },
++		{ PHYCLKRST, "PHYCLKRST" }, { PHYREG0, "PHYREG0" }, { PHYPARAM0, "PHYPARAM0" },
++		{ PHYPARAM1, "PHYPARAM1" }, { PHYTEST, "PHYTEST" }, { PHYRESUME, "PHYRESUME" },
++		{ LINKPORT, "LINKPORT" }, { PHYPARAM2, "PHYPARAM2" }, { PHYSELECTION, "PHYSELECTION" },
++	};
++	int n = 0, i;
++
++	n += sysfs_emit_at(buf, n, "phy inits %d, %s, version word 0x%08x, PMU 0x704 = 0x%08x\n",
++			   u->inits, u->powered ? "powered" : "isolated", readl(u->raw), readl(u->pmu));
++	for (i = 0; i < ARRAY_SIZE(r); i++)
++		n += sysfs_emit_at(buf, n, "  +0x%02x %-12s 0x%08x\n", r[i].off, r[i].name,
++				   readl(u->base + r[i].off));
++	if (u->cmu)
++		for (i = 0; i < ARRAY_SIZE(fsys0_regs); i++)
++			n += sysfs_emit_at(buf, n, "  CMU_FSYS0 0x%04x %-22s 0x%08x\n", fsys0_regs[i].off,
++					   fsys0_regs[i].name, readl(u->cmu + fsys0_regs[i].off));
++	for (i = 0; i < u->nclks; i++)
++		n += sysfs_emit_at(buf, n, "  clock %-28s %lu Hz\n", u->clks[i].id, clk_get_rate(u->clks[i].clk));
++	return n;
++}
++static DEVICE_ATTR_RO(status);
++
++static void __iomem *wusb_map(struct platform_device *pdev, const char *name)
++{
++	struct resource *r = platform_get_resource_byname(pdev, IORESOURCE_MEM, name);
++
++	/* shared blocks (PMU, CMUs): mapped, never requested */
++	return r ? devm_ioremap(&pdev->dev, r->start, resource_size(r)) : NULL;
++}
++
++static int wusb_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct phy_provider *prov;
++	struct phy *phy;
++	struct wusb *u;
++	int i;
++
++	u = devm_kzalloc(dev, sizeof(*u), GFP_KERNEL);
++	if (!u)
++		return -ENOMEM;
++	u->dev = dev;
++	mutex_init(&u->lock);
++	platform_set_drvdata(pdev, u);
++	u->raw = wusb_map(pdev, "phy");
++	u->base = u->raw;
++	u->base2 = wusb_map(pdev, "phy2");
++	u->refclk = wusb_map(pdev, "refclk");
++	u->pmu = wusb_map(pdev, "pmu");
++	u->cmu = wusb_map(pdev, "cmu");
++	u->top = wusb_map(pdev, "top");
++	if (!u->raw || !u->pmu)
++		return -ENOMEM;
++	u->nclks = devm_clk_bulk_get_all(dev, &u->clks);
++	if (u->nclks < 0)
++		return dev_err_probe(dev, u->nclks, "clocks\n");
++
++	dev_info(dev, "at boot: PMU 0x704 = 0x%08x, refclk +0xc = 0x%08x, version word 0x%08x\n",
++		 readl(u->pmu), u->refclk ? readl(u->refclk + 0xc) : 0, readl(u->raw));
++	for (i = 0; i <= 0x6c; i += 4)
++		dev_info(dev, "at boot: USBCON +0x%02x = 0x%08x\n", i, readl(u->raw + i));
++	wusb_log_clocks(u, "boot");
++
++	phy = devm_phy_create(dev, NULL, &wusb_ops);
++	if (IS_ERR(phy))
++		return PTR_ERR(phy);
++	phy_set_drvdata(phy, u);
++	device_create_file(dev, &dev_attr_status);
++	prov = devm_of_phy_provider_register(dev, of_phy_simple_xlate);
++	return PTR_ERR_OR_ZERO(prov);
++}
++
++static const struct of_device_id wusb_of_match[] = {
++	{ .compatible = "wawaos,exynos8895-usbdrd-phy" },
++	{ }
++};
++
++static struct platform_driver wusb_driver = {
++	.probe = wusb_probe,
++	.driver = {
++		.name = "wawa-usbphy",
++		.of_match_table = wusb_of_match,
++		.suppress_bind_attrs = true,
++	},
++};
++module_platform_driver(wusb_driver);
++MODULE_LICENSE("GPL");

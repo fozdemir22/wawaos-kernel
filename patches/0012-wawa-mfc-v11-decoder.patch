@@ -1,0 +1,229 @@
+WawaOS: Exynos 8895 MFC v11 H.264 *decoding* (Gallery video player).
+
+The S8's MFC firmware (Samsung mfc_fw.bin) refused mainline's decoder
+setup: INIT_BUFFERS with every picture buffer address up front ("static
+DPB") failed at once on the phone (2026-12-07: REQBUFS capture returned,
+QUERYBUF then failed because the context was in the error state, and the
+chip stayed stuck). Samsung's own driver for this chip
+(exynos8895 kernel, drivers/media/platform/exynos/mfc) only knows the
+"dynamic DPB" way, done here for v11 only:
+ - INIT_BUFFERS: D_INIT_BUFFER_OPTIONS bit 3 (dynamic), no DPB addresses
+ - each frame: one free capture buffer goes into its slot (vb2 index),
+   D_DYNAMIC_DPB_FLAG = that slot, D_AVAILABLE_DPB_FLAG = it + slots the
+   firmware still references
+ - after each frame: D_USED_DPB_FLAG (0xF724) = slots still referenced;
+   a buffer is not handed over again while referenced or until displayed
+ - MV buffer size like Samsung (DEC_MV_SIZE_MB: +1024, aligned 32)
+Other MFC versions are unchanged.
+
+diff --git a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc.c b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc.c
+index 6da64d3..e536802 100644
+--- a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc.c
++++ b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc.c
+@@ -249,6 +249,7 @@ static void s5p_mfc_handle_frame_all_extracted(struct s5p_mfc_ctx *ctx)
+ 		dst_buf->b->flags |= V4L2_BUF_FLAG_LAST;
+ 
+ 		ctx->dec_dst_flag &= ~(1 << dst_buf->b->vb2_buf.index);
++		clear_bit(dst_buf->b->vb2_buf.index, &ctx->dyn_given);
+ 		vb2_buffer_done(&dst_buf->b->vb2_buf, VB2_BUF_STATE_DONE);
+ 	}
+ }
+@@ -358,6 +359,7 @@ static void s5p_mfc_handle_frame_new(struct s5p_mfc_ctx *ctx, unsigned int err)
+ 						ctx->chroma_size);
+ 			clear_bit(dst_buf->b->vb2_buf.index,
+ 							&ctx->dec_dst_flag);
++			clear_bit(dst_buf->b->vb2_buf.index, &ctx->dyn_given);
+ 
+ 			vb2_buffer_done(&dst_buf->b->vb2_buf, err ?
+ 				VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE);
+@@ -385,6 +387,21 @@ static void s5p_mfc_handle_frame(struct s5p_mfc_ctx *ctx,
+ 				& S5P_FIMV_DEC_STATUS_RESOLUTION_MASK)
+ 				>> S5P_FIMV_DEC_STATUS_RESOLUTION_SHIFT;
+ 	mfc_debug(2, "Frame Status: %x\n", dst_frame_status);
++	if (IS_MFCV11(dev)) {
++		/* dynamic DPB: which slots the firmware still holds; the buffer
++		 * given with this frame stays taken only if it was decoded into */
++		ctx->dyn_used = readl(dev->regs_base + S5P_FIMV_D_USED_DPB_FLAG_LOWER_V11);
++		if (ctx->dyn_set >= 0) {
++			u32 dec_y = (u32)s5p_mfc_hw_call(dev->mfc_ops, get_dec_y_adr, dev);
++
++			if ((dec_frame_status != S5P_FIMV_DEC_STATUS_DECODING_ONLY &&
++			     dec_frame_status != S5P_FIMV_DEC_STATUS_DECODING_DISPLAY) ||
++			    dec_y != ctx->dyn_set_addr)
++				clear_bit(ctx->dyn_set, &ctx->dyn_given);
++			ctx->dyn_set = -1;
++		}
++		mfc_debug(2, "v11 dpb: used %lx given %lx\n", ctx->dyn_used, ctx->dyn_given);
++	}
+ 	if (ctx->state == MFCINST_RES_CHANGE_INIT)
+ 		ctx->state = MFCINST_RES_CHANGE_FLUSH;
+ 	if (res_change == S5P_FIMV_RES_INCREASE ||
+diff --git a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_common.h b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_common.h
+index 58dc176..bc1b771 100644
+--- a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_common.h
++++ b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_common.h
+@@ -684,6 +684,11 @@ struct s5p_mfc_ctx {
+ 
+ 	unsigned int sequence;
+ 	unsigned long dec_dst_flag;
++	/* WawaOS, MFC v11 "dynamic" DPB (see s5p_mfc_dyn_pick): */
++	unsigned long dyn_used;      /* DPB slots the firmware still references */
++	unsigned long dyn_given;     /* handed to the firmware, not displayed yet */
++	int dyn_set;                 /* slot given with the last frame, -1 none */
++	u32 dyn_set_addr;
+ 	size_t dec_src_buf_size;
+ 
+ 	/* Control values */
+@@ -790,6 +795,18 @@ void s5p_mfc_cleanup_queue(struct list_head *lh, struct vb2_queue *vq);
+ #define IS_MFCV8_PLUS(dev)	((dev)->variant->version >= 0x80)
+ #define IS_MFCV10_PLUS(dev)	((dev)->variant->version >= 0xA0)
+ #define IS_MFCV12(dev)		((dev)->variant->version >= 0xC0)
++/* WawaOS: Exynos 8895 MFC v11 (0xB0). Its firmware decodes only with
++ * "dynamic" DPBs, like Samsung's own driver for this chip
++ * (drivers/media/platform/exynos/mfc, s5p_mfc_set_dynamic_dpb): no picture
++ * addresses at INIT_BUFFERS, one free capture buffer handed over with each
++ * frame (its slot = its vb2 index), and the firmware reports which slots
++ * it still references (D_USED_DPB_FLAG) after every frame. */
++#define IS_MFCV11(dev)		((dev)->variant->version == 0xB0)
++#define S5P_FIMV_D_AVAILABLE_DPB_FLAG_UPPER_V11	0xF5B8
++#define S5P_FIMV_D_DYNAMIC_DPB_FLAG_UPPER_V11	0xF5D4
++#define S5P_FIMV_D_DYNAMIC_DPB_FLAG_LOWER_V11	0xF5D8
++#define S5P_FIMV_D_USED_DPB_FLAG_LOWER_V11	0xF724
++#define S5P_FIMV_D_INIT_BUF_OPT_DYNAMIC_DPB_V11	(1 << 3)
+ #define FW_HAS_E_MIN_SCRATCH_BUF(dev) (IS_MFCV10_PLUS(dev))
+ 
+ #define MFC_V5_BIT	BIT(0)
+@@ -808,4 +825,27 @@ void s5p_mfc_cleanup_queue(struct list_head *lh, struct vb2_queue *vq);
+ 
+ #define MFC_V10PLUS_BITS	(MFC_V10_BIT | MFC_V12_BIT)
+ 
++/* WawaOS, MFC v11: a queued capture buffer the firmware may decode into
++ * (not referenced, not waiting to be displayed), NULL if none */
++static inline struct s5p_mfc_buf *s5p_mfc_dyn_pick(struct s5p_mfc_ctx *ctx)
++{
++	struct s5p_mfc_buf *b;
++
++	list_for_each_entry(b, &ctx->dst_queue, list) {
++		unsigned int i = b->b->vb2_buf.index;
++
++		if (!test_bit(i, &ctx->dyn_used) && !test_bit(i, &ctx->dyn_given))
++			return b;
++	}
++	return NULL;
++}
++
++static inline void s5p_mfc_dyn_reset(struct s5p_mfc_ctx *ctx)
++{
++	ctx->dyn_used = 0;
++	ctx->dyn_given = 0;
++	ctx->dyn_set = -1;
++	ctx->dyn_set_addr = 0;
++}
++
+ #endif /* S5P_MFC_COMMON_H_ */
+diff --git a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_dec.c b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_dec.c
+index afd28be..24798b6 100644
+--- a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_dec.c
++++ b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_dec.c
+@@ -264,7 +264,8 @@ static int s5p_mfc_ctx_ready(struct s5p_mfc_ctx *ctx)
+ 	/* Context is to decode a frame */
+ 	if (ctx->src_queue_cnt >= 1 &&
+ 	    ctx->state == MFCINST_RUNNING &&
+-	    ctx->dst_queue_cnt >= ctx->pb_count)
++	    ctx->dst_queue_cnt >= ctx->pb_count &&
++	    (!IS_MFCV11(ctx->dev) || s5p_mfc_dyn_pick(ctx)))
+ 		return 1;
+ 	/* Context is to return last frame */
+ 	if (ctx->state == MFCINST_FINISHING &&
+@@ -1106,6 +1107,7 @@ static void s5p_mfc_stop_streaming(struct vb2_queue *q)
+ 		ctx->dst_queue_cnt = 0;
+ 		ctx->dpb_flush_flag = 1;
+ 		ctx->dec_dst_flag = 0;
++		s5p_mfc_dyn_reset(ctx);
+ 		if (IS_MFCV6_PLUS(dev) && (ctx->state == MFCINST_RUNNING)) {
+ 			ctx->state = MFCINST_FLUSH;
+ 			set_work_bit_irqsave(ctx);
+diff --git a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_opr_v6.c b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_opr_v6.c
+index 98f8292..2f9d726 100644
+--- a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_opr_v6.c
++++ b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_opr_v6.c
+@@ -523,6 +523,8 @@ static void s5p_mfc_dec_calc_dpb_size_v6(struct s5p_mfc_ctx *ctx)
+ 			ctx->codec_mode == S5P_MFC_CODEC_H264_MVC_DEC) {
+ 		if (IS_MFCV12(dev))
+ 			ctx->mv_size = S5P_MFC_DEC_MV_SIZE(ctx->img_width, ctx->img_height, 1024);
++		else if (IS_MFCV11(dev))   /* Samsung 8895: DEC_MV_SIZE_MB, 1024, aligned 32 */
++			ctx->mv_size = ALIGN(S5P_MFC_DEC_MV_SIZE(ctx->img_width, ctx->img_height, 1024), 32);
+ 		else if (IS_MFCV10_PLUS(dev))
+ 			ctx->mv_size = S5P_MFC_DEC_MV_SIZE(ctx->img_width, ctx->img_height, 512);
+ 		else
+@@ -654,8 +656,8 @@ static int s5p_mfc_set_dec_frame_buffer_v6(struct s5p_mfc_ctx *ctx)
+ 	mfc_debug(2, "Frame size: %d ch: %d mv: %d\n",
+ 			frame_size, frame_size_ch, frame_size_mv);
+ 
+-	for (i = 0; i < ctx->total_dpb_count; i++) {
+-		/* Bank2 */
++	for (i = 0; i < ctx->total_dpb_count && !IS_MFCV11(dev); i++) {
++		/* Bank2 (v11: given one by one with each frame) */
+ 		mfc_debug(2, "Luma %d: %zx\n", i,
+ 					ctx->dst_bufs[i].cookie.raw.luma);
+ 		writel(ctx->dst_bufs[i].cookie.raw.luma,
+@@ -704,6 +706,11 @@ static int s5p_mfc_set_dec_frame_buffer_v6(struct s5p_mfc_ctx *ctx)
+ 		return -ENOMEM;
+ 	}
+ 
++	if (IS_MFCV11(dev)) {
++		writel(S5P_FIMV_D_INIT_BUF_OPT_DYNAMIC_DPB_V11, mfc_regs->d_init_buffer_options);
++		s5p_mfc_dyn_reset(ctx);
++	}
++
+ 	writel(ctx->inst_no, mfc_regs->instance_id);
+ 	s5p_mfc_hw_call(dev->mfc_cmds, cmd_host2risc, dev,
+ 			S5P_FIMV_CH_INIT_BUFS_V6, NULL);
+@@ -1833,7 +1840,35 @@ static int s5p_mfc_decode_one_frame_v6(struct s5p_mfc_ctx *ctx,
+ 	struct s5p_mfc_dev *dev = ctx->dev;
+ 	const struct s5p_mfc_regs *mfc_regs = dev->mfc_regs;
+ 
+-	writel(ctx->dec_dst_flag, mfc_regs->d_available_dpb_flag_lower);
++	if (IS_MFCV11(dev)) {
++		/* dynamic DPB: hand over one free capture buffer */
++		struct s5p_mfc_buf *b = s5p_mfc_dyn_pick(ctx);
++		unsigned long set = 0;
++
++		ctx->dyn_set = -1;
++		ctx->dyn_set_addr = 0;
++		if (b) {
++			unsigned int i = b->b->vb2_buf.index;
++
++			writel(ctx->luma_size, mfc_regs->d_first_plane_dpb_size);
++			writel(ctx->chroma_size, mfc_regs->d_second_plane_dpb_size);
++			writel(b->cookie.raw.luma, mfc_regs->d_first_plane_dpb + i * 4);
++			writel(b->cookie.raw.chroma, mfc_regs->d_second_plane_dpb + i * 4);
++			set = 1UL << i;
++			set_bit(i, &ctx->dyn_given);
++			ctx->dyn_set = i;
++			ctx->dyn_set_addr = (u32)b->cookie.raw.luma;
++		} else if (last_frame == 0) {
++			mfc_debug(2, "v11: no free capture buffer for this frame\n");
++			return -EAGAIN;
++		}
++		writel(set, dev->regs_base + S5P_FIMV_D_DYNAMIC_DPB_FLAG_LOWER_V11);
++		writel(0, dev->regs_base + S5P_FIMV_D_DYNAMIC_DPB_FLAG_UPPER_V11);
++		writel(set | ctx->dyn_used, mfc_regs->d_available_dpb_flag_lower);
++		writel(0, dev->regs_base + S5P_FIMV_D_AVAILABLE_DPB_FLAG_UPPER_V11);
++	} else {
++		writel(ctx->dec_dst_flag, mfc_regs->d_available_dpb_flag_lower);
++	}
+ 	writel(ctx->slice_interface & 0x1, mfc_regs->d_slice_if_enable);
+ 
+ 	writel(ctx->inst_no, mfc_regs->instance_id);
+@@ -1983,9 +2018,7 @@ static inline int s5p_mfc_run_dec_frame(struct s5p_mfc_ctx *ctx)
+ 		mfc_debug(2, "Setting ctx->state to FINISHING\n");
+ 		ctx->state = MFCINST_FINISHING;
+ 	}
+-	s5p_mfc_decode_one_frame_v6(ctx, last_frame);
+-
+-	return 0;
++	return s5p_mfc_decode_one_frame_v6(ctx, last_frame);
+ }
+ 
+ static inline int s5p_mfc_run_enc_frame(struct s5p_mfc_ctx *ctx)

@@ -1,0 +1,116 @@
+WawaOS: Exynos 8895 MFC v11, closing the decoder cleanly.
+
+Phone test 2026-12-07 (build 1848): the first video thumbnail decoded
+(patch 0012 works), but after closing the decoder pd-mfc did not power
+off (STATUS 0x0009000f), and the next open failed to boot the firmware
+(FW_STATUS timeout) until a restart. wawa-mfc also turned off the
+MFC_BUS clock although the domain stayed on (genpd still saw it on, so
+the next open ran with the bus clock off; "already disabled" warnings).
+
+ - s5p_mfc_deinit_hw (v11): Samsung's order for this chip
+   (s5p_mfc_deinit_hw -> s5p_mfc_mfc_off): no reset (the reset's bus
+   reset left MFC_BUS_RESET_CTRL holding the bus), wait for MFC_BUS_STATUS
+   to go quiet, then MFC_OFF (0x7120) = 1. Logs MFC_STATE / pending bus.
+ - s5p_mfc_init_hw (v11): release a held bus (BUS_RESET_CTRL bit 0, like
+   Samsung's s5p_mfc_start_bus) before the reset, and log the state.
+ - wawa-mfc: when pd-mfc does not go down, ask for "on" again, keep the
+   bus clock and return -EBUSY, so genpd and the hardware agree.
+
+diff --git a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_common.h b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_common.h
+index bc1b7713f..31ec0353c 100644
+--- a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_common.h
++++ b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_common.h
+@@ -807,6 +807,10 @@ void s5p_mfc_cleanup_queue(struct list_head *lh, struct vb2_queue *vq);
+ #define S5P_FIMV_D_DYNAMIC_DPB_FLAG_LOWER_V11	0xF5D8
+ #define S5P_FIMV_D_USED_DPB_FLAG_LOWER_V11	0xF724
+ #define S5P_FIMV_D_INIT_BUF_OPT_DYNAMIC_DPB_V11	(1 << 3)
++#define S5P_FIMV_MFC_BUS_STATUS_V11		0x7018
++#define S5P_FIMV_MFC_RPEND_V11			0x7028
++#define S5P_FIMV_MFC_WPEND_V11			0x702C
++#define S5P_FIMV_MFC_STATE_V11			0x7124
+ #define FW_HAS_E_MIN_SCRATCH_BUF(dev) (IS_MFCV10_PLUS(dev))
+ 
+ #define MFC_V5_BIT	BIT(0)
+diff --git a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_ctrl.c b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_ctrl.c
+index 625d77b2b..4396aec77 100644
+--- a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_ctrl.c
++++ b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_ctrl.c
+@@ -222,6 +222,17 @@ int s5p_mfc_init_hw(struct s5p_mfc_dev *dev)
+ 	/* 0. MFC reset */
+ 	mfc_debug(2, "MFC reset..\n");
+ 	s5p_mfc_clock_on(dev);
++	if (IS_MFCV11(dev)) {
++		/* WawaOS: if the power domain stayed on, a bus reset from
++		 * before may still hold the bus (bit 0): let it go, like
++		 * Samsung's s5p_mfc_start_bus */
++		u32 b = mfc_read(dev, S5P_FIMV_MFC_BUS_RESET_CTRL);
++
++		dev_info(&dev->plat_dev->dev, "v11 init: BUS_RESET_CTRL 0x%x, MFC_STATE 0x%x, BUS_STATUS 0x%x\n",
++			 b, mfc_read(dev, S5P_FIMV_MFC_STATE_V11), mfc_read(dev, S5P_FIMV_MFC_BUS_STATUS_V11));
++		if (b & 1)
++			mfc_write(dev, b & ~1, S5P_FIMV_MFC_BUS_RESET_CTRL);
++	}
+ 	dev->risc_on = 0;
+ 	ret = s5p_mfc_reset(dev);
+ 	if (ret) {
+@@ -296,6 +307,28 @@ void s5p_mfc_deinit_hw(struct s5p_mfc_dev *dev)
+ {
+ 	s5p_mfc_clock_on(dev);
+ 
++	if (IS_MFCV11(dev)) {
++		/* WawaOS: Samsung's 8895 order (s5p_mfc_deinit_hw ->
++		 * s5p_mfc_mfc_off): no reset here (a bus reset left the bus
++		 * held and pd-mfc would not power off after decoding); let
++		 * the bus go quiet, then MFC_OFF = 1 so the block can be
++		 * powered down. The next open resets it anyway. */
++		unsigned long t = jiffies + msecs_to_jiffies(MFC_BW_TIMEOUT);
++		u32 st;
++
++		while ((st = mfc_read(dev, S5P_FIMV_MFC_BUS_STATUS_V11)) != 0 &&
++		       !time_after(jiffies, t))
++			usleep_range(50, 100);
++		dev_info(&dev->plat_dev->dev, "v11 off: MFC_STATE 0x%x, BUS_STATUS 0x%x, pending R 0x%x W 0x%x\n",
++			 mfc_read(dev, S5P_FIMV_MFC_STATE_V11), st,
++			 mfc_read(dev, S5P_FIMV_MFC_RPEND_V11), mfc_read(dev, S5P_FIMV_MFC_WPEND_V11));
++		mfc_write(dev, 0x1, S5P_FIMV_MFC_CLOCK_OFF_V10);
++		dev->risc_on = 0;
++		s5p_mfc_hw_call(dev->mfc_ops, release_dev_context_buffer, dev);
++		s5p_mfc_clock_off(dev);
++		return;
++	}
++
+ 	s5p_mfc_reset(dev);
+ 	s5p_mfc_hw_call(dev->mfc_ops, release_dev_context_buffer, dev);
+ 
+diff --git a/drivers/soc/samsung/wawa-mfc.c b/drivers/soc/samsung/wawa-mfc.c
+index 7bcffaba4..458a4ccb0 100755
+--- a/drivers/soc/samsung/wawa-mfc.c
++++ b/drivers/soc/samsung/wawa-mfc.c
+@@ -170,14 +170,25 @@ static int wmfc_off(struct generic_pm_domain *pd)
+ 	int ret;
+ 
+ 	mutex_lock(&m->lock);
+-	m->powered = 0;
+ 	writel(readl(m->pmu + PD_CONFIG) & ~0xf, m->pmu + PD_CONFIG);
+ 	ret = readl_poll_timeout(m->pmu + PD_STATUS, st, !(st & 0xf), 10, 20000);
+ 	dev_info(m->dev, "pd-mfc power off %s (STATUS 0x%08x)\n", ret ? "TIMED OUT" : "ok", st);
++	if (ret) {
++		/* did not go down: ask for "on" again and keep the bus
++		 * clock, so genpd (which now still sees it on) and the
++		 * hardware agree and the next open finds a running block */
++		writel((readl(m->pmu + PD_CONFIG) & ~0xf) | 0xf, m->pmu + PD_CONFIG);
++		readl_poll_timeout(m->pmu + PD_STATUS, st, (st & 0xf) == 0xf, 10, 20000);
++		dev_info(m->dev, "pd-mfc kept on (STATUS 0x%08x)\n", st);
++		m->fails++;
++		mutex_unlock(&m->lock);
++		return -EBUSY;
++	}
++	m->powered = 0;
+ 	if (m->bus)
+ 		clk_disable_unprepare(m->bus);
+ 	mutex_unlock(&m->lock);
+-	return ret;
++	return 0;
+ }
+ 
+ /* /sys/bus/platform/devices/16484160.mfc-pd/status (read only) */

@@ -1,0 +1,365 @@
+diff --git a/drivers/media/platform/samsung/s5p-mfc/regs-mfc-v10.h b/drivers/media/platform/samsung/s5p-mfc/regs-mfc-v10.h
+index fadd9139b..d9fa882a2 100644
+--- a/drivers/media/platform/samsung/s5p-mfc/regs-mfc-v10.h
++++ b/drivers/media/platform/samsung/s5p-mfc/regs-mfc-v10.h
+@@ -53,6 +53,9 @@
+ #define MAX_FW_SIZE_V10		(SZ_1M)
+ #define MAX_CPB_SIZE_V10	(3 * SZ_1M)
+ #define MFC_VERSION_V10		0xA0
++/* WawaOS: Exynos 8895 MFC v11 (Samsung ip_ver 15, IP_VER_MFC_8K_0 = 0x1100):
++ * same registers and command protocol as v10 (Samsung uses s5p_mfc_regs_v10.h) */
++#define MFC_VERSION_V11		0xB0
+ #define MFC_NUM_PORTS_V10	1
+ 
+ /* MFCv10 codec defines*/
+diff --git a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc.c b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc.c
+index 32eb402d4..6da64d389 100644
+--- a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc.c
++++ b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc.c
+@@ -1223,6 +1223,11 @@ static int s5p_mfc_configure_common_memory(struct s5p_mfc_dev *mfc_dev)
+ 	if (IS_ENABLED(CONFIG_DMA_CMA) || exynos_is_iommu_available(dev))
+ 		mem_size = SZ_8M;
+ 
++	/* WawaOS (Exynos 8895, no IOMMU): codec buffers for 1080p and 4K
++	 * encoding (reference frames, motion estimation) come from this pool */
++	if (mfc_dev->variant->version == MFC_VERSION_V11)
++		mem_size = SZ_64M;
++
+ 	if (mfc_mem_size)
+ 		mem_size = memparse(mfc_mem_size, NULL);
+ 
+@@ -1680,6 +1685,20 @@ static const struct s5p_mfc_variant mfc_drvdata_v10 = {
+ 	.fw_name[0]     = "s5p-mfc-v10.fw",
+ };
+ 
++/* WawaOS: Exynos 8895 (Galaxy S8) MFC v11. Buffer sizes are Samsung's for
++ * this chip (s5p_mfc.c mfc_buf_size_v6: dev ctx 30 KB, H.264 enc ctx 100 KB,
++ * firmware 1 MB), equal to v10. Firmware: Samsung's mfc_fw.bin. The power
++ * domain comes from drivers/soc/samsung/wawa-mfc.c. */
++static const struct s5p_mfc_variant mfc_drvdata_v11 = {
++	.version        = MFC_VERSION_V11,
++	.version_bit    = MFC_V10_BIT,
++	.port_num       = MFC_NUM_PORTS_V10,
++	.buf_size       = &buf_size_v10,
++	.fw_name[0]     = "mfc_fw.bin",
++	.clk_names	= {"mfc"},
++	.num_clocks	= 1,
++};
++
+ static struct s5p_mfc_buf_size_v6 mfc_buf_size_v12 = {
+ 	.dev_ctx        = MFC_CTX_BUF_SIZE_V12,
+ 	.h264_dec_ctx   = MFC_H264_DEC_CTX_BUF_SIZE_V12,
+@@ -1727,6 +1746,9 @@ static const struct of_device_id exynos_mfc_match[] = {
+ 	}, {
+ 		.compatible = "samsung,mfc-v10",
+ 		.data = &mfc_drvdata_v10,
++	}, {
++		.compatible = "samsung,exynos8895-mfc",
++		.data = &mfc_drvdata_v11,
+ 	}, {
+ 		.compatible = "tesla,fsd-mfc",
+ 		.data = &mfc_drvdata_v12,
+diff --git a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_enc.c b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_enc.c
+index 3f8701e56..7510cc695 100644
+--- a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_enc.c
++++ b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_enc.c
+@@ -315,7 +315,7 @@ static struct mfc_control controls[] = {
+ 		.id = V4L2_CID_MPEG_VIDEO_H264_LEVEL,
+ 		.type = V4L2_CTRL_TYPE_MENU,
+ 		.minimum = V4L2_MPEG_VIDEO_H264_LEVEL_1_0,
+-		.maximum = V4L2_MPEG_VIDEO_H264_LEVEL_4_0,
++		.maximum = V4L2_MPEG_VIDEO_H264_LEVEL_5_1,
+ 		.default_value = V4L2_MPEG_VIDEO_H264_LEVEL_1_0,
+ 	},
+ 	{
+@@ -1722,7 +1722,7 @@ static int vidioc_streamoff(struct file *file, void *priv,
+ 
+ static inline int h264_level(enum v4l2_mpeg_video_h264_level lvl)
+ {
+-	static unsigned int t[V4L2_MPEG_VIDEO_H264_LEVEL_4_0 + 1] = {
++	static unsigned int t[V4L2_MPEG_VIDEO_H264_LEVEL_5_1 + 1] = {
+ 		/* V4L2_MPEG_VIDEO_H264_LEVEL_1_0   */ 10,
+ 		/* V4L2_MPEG_VIDEO_H264_LEVEL_1B    */ 9,
+ 		/* V4L2_MPEG_VIDEO_H264_LEVEL_1_1   */ 11,
+@@ -1735,6 +1735,10 @@ static inline int h264_level(enum v4l2_mpeg_video_h264_level lvl)
+ 		/* V4L2_MPEG_VIDEO_H264_LEVEL_3_1   */ 31,
+ 		/* V4L2_MPEG_VIDEO_H264_LEVEL_3_2   */ 32,
+ 		/* V4L2_MPEG_VIDEO_H264_LEVEL_4_0   */ 40,
++		/* V4L2_MPEG_VIDEO_H264_LEVEL_4_1   */ 41,
++		/* V4L2_MPEG_VIDEO_H264_LEVEL_4_2   */ 42,
++		/* V4L2_MPEG_VIDEO_H264_LEVEL_5_0   */ 50,
++		/* V4L2_MPEG_VIDEO_H264_LEVEL_5_1   */ 51,
+ 	};
+ 	return t[lvl];
+ }
+diff --git a/drivers/soc/samsung/Makefile b/drivers/soc/samsung/Makefile
+index e93a93378..2430837c8 100644
+--- a/drivers/soc/samsung/Makefile
++++ b/drivers/soc/samsung/Makefile
+@@ -18,3 +18,4 @@ obj-$(CONFIG_ARCH_EXYNOS)	+= wawa-abox.o
+ obj-$(CONFIG_ARCH_EXYNOS)	+= wawa-g3d.o
+ obj-$(CONFIG_ARCH_EXYNOS)	+= wawa-scanout.o
+ obj-$(CONFIG_ARCH_EXYNOS)	+= wawa-cam.o
++obj-$(CONFIG_ARCH_EXYNOS)	+= wawa-mfc.o
+diff --git a/drivers/soc/samsung/wawa-mfc.c b/drivers/soc/samsung/wawa-mfc.c
+new file mode 100755
+index 000000000..7bcffaba4
+--- /dev/null
++++ b/drivers/soc/samsung/wawa-mfc.c
+@@ -0,0 +1,256 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * WawaOS: Exynos 8895 MFC (Multi Format Codec v11) power domain, for the
++ * mainline s5p-mfc driver (kernel/patches/0010 adds the v11 variant there).
++ *
++ * From Samsung's 4.4 kernel for the S8 (universal8895):
++ *  - exynos8895-pm-domains.dtsi pd_mfc: PMU 0x16484160 CONFIGURATION,
++ *    +4 STATUS; pmucal_local_exynos8895.h mfc_on: CONFIGURATION = 0xF, wait
++ *    STATUS = 0xF; mfc_off: CONFIGURATION = 0, wait STATUS = 0.
++ *  - cal-if exynos8895 cmucal-sfr.c: CMU_MFC 0x13C00000, user mux
++ *    PLL_CON0_MUX_CLKCMU_MFC_BUS_USER 0x100 (bit 4 = CMU_TOP clock, bit 7
++ *    busy), DIV_CLK_MFC_BUSP 0x1800 (cmucal-vclklut.c blk_mfc = 3), gates
++ *    0x2000..0x2070; CMU_BUSC 0x15A00000 gates on the MFC bus path:
++ *    LHM_AXI_D0_MFC 0x2078, LHM_AXI_D1_MFC 0x2084, LHS_AXI_P_MFC 0x20cc.
++ *    Gate rule as Samsung's ra_set_gate(): MANUAL (bit 20) set -> CG_VAL
++ *    (bit 21) = 1; else ENABLE_AUTOMATIC_CLKGATING (bit 28) = 0 (wawa-cam does
++ *    the same for CMU_CAM).
++ *  - The MFC clock comes from CMU_TOP MFC_BUS (mainline clk-exynos8895,
++ *    gout_cmu_mfc_bus). Its rate and the INT/MIF voltages are NOT changed
++ *    here: step 1 only logs them (MUX 0x1098, DIV 0x1898, GATE 0x20a0).
++ *  - SYSMMU_MFC0 0x13C80000 / SYSMMU_MFC1 0x13CA0000 are left alone (reset
++ *    state after power on = MMU off, bypass); their CTRL/CFG/STATUS are logged.
++ * Every write is logged (old -> new) to the kernel log (boot.log).
++ */
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/pm_domain.h>
++
++#define PD_CONFIG		0x0
++#define PD_STATUS		0x4
++#define CMU_MFC_BUS_USER	0x0100
++#define CMU_MFC_OPTION		0x0800
++#define CMU_MFC_DIV_BUSP	0x1800
++#define TOP_MUX_MFC_BUS		0x1098
++#define TOP_DIV_MFC_BUS		0x1898
++#define TOP_GATE_MFC_BUS	0x20a0
++
++static const struct { u16 off; const char *name; } mfc_gates[] = {
++	{ 0x2000, "CMU_MFC pclk" },
++	{ 0x2010, "AS_P_MFCP pclkm" },
++	{ 0x2014, "AS_P_MFCP pclks" },
++	{ 0x2018, "AXI2APB_MFC" },
++	{ 0x201c, "BTM_MFCD0 aclk" },
++	{ 0x2020, "BTM_MFCD0 pclk" },
++	{ 0x2024, "BTM_MFCD1 aclk" },
++	{ 0x2028, "BTM_MFCD1 pclk" },
++	{ 0x202c, "LHM_AXI_P_MFC" },
++	{ 0x2030, "LHS_AXI_D0_MFC" },
++	{ 0x2034, "LHS_AXI_D1_MFC" },
++	{ 0x2038, "MFC clk" },
++	{ 0x203c, "PMU_MFC pclk" },
++	{ 0x2040, "BCM_MFCD0 aclk" },
++	{ 0x2044, "BCM_MFCD0 pclk" },
++	{ 0x2048, "BCM_MFCD1 aclk" },
++	{ 0x204c, "BCM_MFCD1 pclk" },
++	{ 0x2050, "RSTNSYNC_MFC_BUSD" },
++	{ 0x2054, "RSTNSYNC_MFC_BUSP" },
++	{ 0x2058, "SMMU_MFCD0 aclk" },
++	{ 0x205c, "SMMU_MFCD0 pclk ns" },
++	{ 0x2060, "SMMU_MFCD0 pclk s" },
++	{ 0x2064, "SMMU_MFCD1 aclk" },
++	{ 0x2068, "SMMU_MFCD1 pclk ns" },
++	{ 0x206c, "SMMU_MFCD1 pclk s" },
++	{ 0x2070, "SYSREG_MFC pclk" },
++};
++
++static const struct { u16 off; const char *name; } busc_gates[] = {
++	{ 0x2078, "BUSC LHM_AXI_D0_MFC" },
++	{ 0x2084, "BUSC LHM_AXI_D1_MFC" },
++	{ 0x20cc, "BUSC LHS_AXI_P_MFC" },
++};
++
++struct wmfc {
++	struct device *dev;
++	void __iomem *pmu, *cmu, *busc, *top, *mmu[2];
++	struct clk *bus;
++	struct generic_pm_domain pd;
++	struct mutex lock;
++	int powered, ons, fails;
++};
++
++static void wmfc_gate(struct wmfc *m, void __iomem *base, u16 off, const char *name)
++{
++	u32 g = readl(base + off), n = g;
++
++	if (g & BIT(20))
++		n = g | BIT(21);
++	else
++		n = g & ~BIT(28);
++	if (n != g)
++		writel(n, base + off);
++	dev_info(m->dev, "  gate 0x%04x %-22s 0x%08x%s\n", off, name, g, n != g ? " -> clock on" : "");
++}
++
++static void wmfc_log_top(struct wmfc *m, const char *when)
++{
++	if (m->top)
++		dev_info(m->dev, "%s: CMU_TOP MFC_BUS mux 0x%08x div 0x%08x (ratio %u) gate 0x%08x, clock %lu Hz\n",
++			 when, readl(m->top + TOP_MUX_MFC_BUS), readl(m->top + TOP_DIV_MFC_BUS),
++			 (readl(m->top + TOP_DIV_MFC_BUS) & 0xf) + 1, readl(m->top + TOP_GATE_MFC_BUS),
++			 m->bus ? clk_get_rate(m->bus) : 0);
++}
++
++static int wmfc_on(struct generic_pm_domain *pd)
++{
++	struct wmfc *m = container_of(pd, struct wmfc, pd);
++	u32 st = 0, v;
++	int ret, i;
++
++	mutex_lock(&m->lock);
++	if (m->bus) {
++		ret = clk_prepare_enable(m->bus);
++		if (ret)
++			dev_err(m->dev, "MFC_BUS clock enable failed: %d\n", ret);
++	}
++	dev_info(m->dev, "pd-mfc on: CONFIGURATION 0x%08x STATUS 0x%08x\n",
++		 readl(m->pmu + PD_CONFIG), readl(m->pmu + PD_STATUS));
++	writel((readl(m->pmu + PD_CONFIG) & ~0xf) | 0xf, m->pmu + PD_CONFIG);
++	ret = readl_poll_timeout(m->pmu + PD_STATUS, st, (st & 0xf) == 0xf, 10, 20000);
++	if (ret) {
++		dev_err(m->dev, "pd-mfc did not power on (STATUS 0x%08x)\n", st);
++		m->fails++;
++		if (m->bus)
++			clk_disable_unprepare(m->bus);
++		mutex_unlock(&m->lock);
++		return ret;
++	}
++	dev_info(m->dev, "pd-mfc powered on (STATUS 0x%08x)\n", st);
++	dev_info(m->dev, "CMU_MFC: BUS_USER 0x%08x, CONTROLLER_OPTION 0x%08x, DIV_BUSP 0x%08x\n",
++		 readl(m->cmu + CMU_MFC_BUS_USER), readl(m->cmu + CMU_MFC_OPTION), readl(m->cmu + CMU_MFC_DIV_BUSP));
++	v = readl(m->cmu + CMU_MFC_BUS_USER);
++	if (!(v & BIT(4))) {
++		writel(v | BIT(4), m->cmu + CMU_MFC_BUS_USER);
++		readl_poll_timeout_atomic(m->cmu + CMU_MFC_BUS_USER, v, !(v & BIT(7)), 1, 1000);
++		dev_info(m->dev, "CMU_MFC: BUS_USER mux -> CMU_TOP clock: 0x%08x\n", readl(m->cmu + CMU_MFC_BUS_USER));
++	}
++	v = readl(m->cmu + CMU_MFC_DIV_BUSP);
++	if ((v & 0x7) != 3) {
++		writel((v & ~0x7) | 3, m->cmu + CMU_MFC_DIV_BUSP);
++		dev_info(m->dev, "CMU_MFC: DIV_BUSP 0x%08x -> 0x%08x (Samsung BLK_MFC value 3)\n",
++			 v, readl(m->cmu + CMU_MFC_DIV_BUSP));
++	}
++	for (i = 0; i < ARRAY_SIZE(mfc_gates); i++)
++		wmfc_gate(m, m->cmu, mfc_gates[i].off, mfc_gates[i].name);
++	if (m->busc)
++		for (i = 0; i < ARRAY_SIZE(busc_gates); i++)
++			wmfc_gate(m, m->busc, busc_gates[i].off, busc_gates[i].name);
++	for (i = 0; i < 2; i++)
++		if (m->mmu[i])
++			dev_info(m->dev, "SYSMMU_MFC%d: CTRL 0x%08x CFG 0x%08x STATUS 0x%08x VERSION 0x%08x (left alone: bypass)\n",
++				 i, readl(m->mmu[i] + 0x0), readl(m->mmu[i] + 0x4), readl(m->mmu[i] + 0x8),
++				 readl(m->mmu[i] + 0x34));
++	wmfc_log_top(m, "power on");
++	m->powered = 1;
++	m->ons++;
++	mutex_unlock(&m->lock);
++	return 0;
++}
++
++static int wmfc_off(struct generic_pm_domain *pd)
++{
++	struct wmfc *m = container_of(pd, struct wmfc, pd);
++	u32 st = 0;
++	int ret;
++
++	mutex_lock(&m->lock);
++	m->powered = 0;
++	writel(readl(m->pmu + PD_CONFIG) & ~0xf, m->pmu + PD_CONFIG);
++	ret = readl_poll_timeout(m->pmu + PD_STATUS, st, !(st & 0xf), 10, 20000);
++	dev_info(m->dev, "pd-mfc power off %s (STATUS 0x%08x)\n", ret ? "TIMED OUT" : "ok", st);
++	if (m->bus)
++		clk_disable_unprepare(m->bus);
++	mutex_unlock(&m->lock);
++	return ret;
++}
++
++/* /sys/bus/platform/devices/16484160.mfc-pd/status (read only) */
++static ssize_t status_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct wmfc *m = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "pd-mfc %s (STATUS 0x%08x), power-ons %d, failures %d, MFC_BUS %lu Hz (div 0x%08x)\n",
++			  m->powered ? "on" : "off", readl(m->pmu + PD_STATUS), m->ons, m->fails,
++			  m->bus ? clk_get_rate(m->bus) : 0, m->top ? readl(m->top + TOP_DIV_MFC_BUS) : 0);
++}
++static DEVICE_ATTR_RO(status);
++
++static void __iomem *wmfc_map(struct platform_device *pdev, const char *name)
++{
++	struct resource *r = platform_get_resource_byname(pdev, IORESOURCE_MEM, name);
++
++	/* shared blocks (PMU, CMU_BUSC, CMU_TOP): mapped, never requested */
++	return r ? devm_ioremap(&pdev->dev, r->start, resource_size(r)) : NULL;
++}
++
++static int wmfc_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct wmfc *m;
++	int ret;
++
++	m = devm_kzalloc(dev, sizeof(*m), GFP_KERNEL);
++	if (!m)
++		return -ENOMEM;
++	m->dev = dev;
++	mutex_init(&m->lock);
++	platform_set_drvdata(pdev, m);
++	m->pmu = wmfc_map(pdev, "pmu");
++	m->cmu = wmfc_map(pdev, "cmu");
++	m->busc = wmfc_map(pdev, "busc");
++	m->top = wmfc_map(pdev, "top");
++	m->mmu[0] = wmfc_map(pdev, "sysmmu0");
++	m->mmu[1] = wmfc_map(pdev, "sysmmu1");
++	if (!m->pmu || !m->cmu)
++		return -ENOMEM;
++	m->bus = devm_clk_get_optional(dev, "bus");
++	if (IS_ERR(m->bus))
++		return dev_err_probe(dev, PTR_ERR(m->bus), "MFC_BUS clock\n");
++	m->powered = (readl(m->pmu + PD_STATUS) & 0xf) == 0xf;
++	dev_info(dev, "pd-mfc at boot: CONFIGURATION 0x%08x STATUS 0x%08x (%s)\n",
++		 readl(m->pmu + PD_CONFIG), readl(m->pmu + PD_STATUS), m->powered ? "on" : "off");
++	wmfc_log_top(m, "boot");
++	if (m->powered && m->bus)
++		clk_prepare_enable(m->bus);	/* keep on/off balanced */
++	device_create_file(dev, &dev_attr_status);
++	m->pd.name = "pd-mfc";
++	m->pd.power_on = wmfc_on;
++	m->pd.power_off = wmfc_off;
++	ret = pm_genpd_init(&m->pd, NULL, !m->powered);
++	if (ret)
++		return ret;
++	return of_genpd_add_provider_simple(dev->of_node, &m->pd);
++}
++
++static const struct of_device_id wmfc_of_match[] = {
++	{ .compatible = "wawaos,exynos8895-mfc-pd" },
++	{ }
++};
++
++static struct platform_driver wmfc_driver = {
++	.probe = wmfc_probe,
++	.driver = {
++		.name = "wawa-mfc-pd",
++		.of_match_table = wmfc_of_match,
++		.suppress_bind_attrs = true,
++	},
++};
++static int __init wmfc_init(void) { return platform_driver_register(&wmfc_driver); }
++postcore_initcall(wmfc_init);
++MODULE_LICENSE("GPL");

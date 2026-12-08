@@ -1,0 +1,109 @@
+WawaOS: Exynos 8895 MFC v11, keep the firmware running after the last close.
+
+On this phone pd-mfc never powers off once the MFC firmware has run (PMU
+STATUS stays 0x9000f, wawa-mfc keeps the domain on). Every attempt to
+restart the firmware in that state failed on the phone (2026-12-07/08):
+- a second SYS_INIT after MFC_OFF = 1: error 0x1e (build 1638)
+- RISC_ON = 0 at close: SError at close
+- firmware copied in again, then s5p_mfc_reset: SError in s5p_mfc_reset
+  (MFC_RESET write), from s5p_mfc_init_hw and from s5p_mfc_load_firmware
+
+So for v11 the first open loads and starts the firmware as before (that
+path decodes fine), and the last close only closes the instance and gates
+the clock, like between two frames: no deinit, no power off. The next open
+reuses the running firmware. The power domain was already stuck on, so the
+battery cost does not change. The watchdog does not try a firmware restart
+on v11 either; the running instances get an error instead.
+
+diff --git a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc.c b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc.c
+index e53680238..40da64dc6 100644
+--- a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc.c
++++ b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc.c
+@@ -198,6 +198,13 @@ static void s5p_mfc_watchdog_worker(struct work_struct *work)
+ 	clear_bit(0, &dev->hw_lock);
+ 	spin_unlock_irqrestore(&dev->irqlock, flags);
+ 
++	if (dev->v11_alive) {
++		/* WawaOS: restarting the v11 firmware faults on this phone
++		 * (see s5p_mfc_release); fail the running instances only. */
++		mfc_err("v11: firmware timeout, no restart (needs a reboot)\n");
++		goto unlock;
++	}
++
+ 	/* De-init MFC */
+ 	s5p_mfc_deinit_hw(dev);
+ 
+@@ -873,6 +880,11 @@ static int s5p_mfc_open(struct file *file)
+ 		dev->watchdog_timer.expires = jiffies +
+ 					msecs_to_jiffies(MFC_WATCHDOG_INTERVAL);
+ 		add_timer(&dev->watchdog_timer);
++		if (dev->v11_alive) {
++			/* WawaOS: see s5p_mfc_release; the firmware from the
++			 * first open is still running and takes new instances. */
++			dev_info(&dev->plat_dev->dev, "v11: reusing the running firmware\n");
++		} else {
+ 		ret = s5p_mfc_power_on(dev);
+ 		if (ret < 0) {
+ 			mfc_err("power on failed\n");
+@@ -889,6 +901,9 @@ static int s5p_mfc_open(struct file *file)
+ 		s5p_mfc_clock_off(dev);
+ 		if (ret)
+ 			goto err_init_hw;
++		if (IS_MFCV11(dev))
++			dev->v11_alive = true;
++		}
+ 	}
+ 	/* Init videobuf2 queue for CAPTURE */
+ 	q = &ctx->vq_dst;
+@@ -957,13 +972,13 @@ static int s5p_mfc_open(struct file *file)
+ 	return ret;
+ 	/* Deinit when failure occurred */
+ err_queue_init:
+-	if (dev->num_inst == 1)
++	if (dev->num_inst == 1 && !dev->v11_alive)
+ 		s5p_mfc_deinit_hw(dev);
+ err_init_hw:
+ err_load_fw:
+ err_pwr_enable:
+ 	if (dev->num_inst == 1) {
+-		if (s5p_mfc_power_off(dev) < 0)
++		if (!dev->v11_alive && s5p_mfc_power_off(dev) < 0)
+ 			mfc_err("power off failed\n");
+ 		timer_delete_sync(&dev->watchdog_timer);
+ 	}
+@@ -1014,11 +1029,23 @@ static int s5p_mfc_release(struct file *file)
+ 		dev->num_inst--;
+ 		if (dev->num_inst == 0) {
+ 			mfc_debug(2, "Last instance\n");
++			if (dev->v11_alive) {
++				/* WawaOS: on the Exynos 8895 pd-mfc never powers off
++				 * after the firmware ran (PMU STATUS stays 0x9000f), and
++				 * every way of restarting the firmware in that half-off
++				 * state (RISC_ON = 0, MFC_RESET, a second SYS_INIT) ended
++				 * in an SError or error 0x1e on the phone. So leave the
++				 * firmware running with its domain on (clock gated, like
++				 * between frames) and let the next open reuse it. */
++				timer_delete_sync(&dev->watchdog_timer);
++				s5p_mfc_clock_off(dev);
++			} else {
+ 			s5p_mfc_deinit_hw(dev);
+ 			timer_delete_sync(&dev->watchdog_timer);
+ 			s5p_mfc_clock_off(dev);
+ 			if (s5p_mfc_power_off(dev) < 0)
+ 				mfc_err("Power off failed\n");
++			}
+ 		} else {
+ 			mfc_debug(2, "Shutting down clock\n");
+ 			s5p_mfc_clock_off(dev);
+diff --git a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_common.h b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_common.h
+index 31ec0353c..d8841af99 100644
+--- a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_common.h
++++ b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_common.h
+@@ -347,6 +347,7 @@ struct s5p_mfc_dev {
+ 	enum s5p_mfc_fw_ver fw_ver;
+ 	bool fw_get_done;
+ 	bool risc_on; /* indicates if RISC is on or off */
++	bool v11_alive; /* WawaOS: v11 firmware left running after the last close */
+ };
+ 
+ /*

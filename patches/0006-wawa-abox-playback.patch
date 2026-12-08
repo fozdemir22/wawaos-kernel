@@ -12,7 +12,7 @@ new file mode 100644
 index 000000000..d04eb1cce
 --- /dev/null
 +++ b/drivers/soc/samsung/wawa-abox.c
-@@ -0,0 +1,1646 @@
+@@ -0,0 +1,1717 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * WawaOS: Exynos 8895 ABOX audio block driven by Samsung's "calliope" DSP
@@ -206,6 +206,10 @@ index 000000000..d04eb1cce
 +	/* build 1640 loopback capture (codec AIF1RX -> AIF1TX -> UAIF0 MIC ->
 +	 * NSRC0 -> SPUM ASRC1 -> SIFM0 -> WDMA1, abox.c DAPM routes) */
 +	void *cbuf; dma_addr_t cdma; u8 *cstore; u32 clen, clast; bool capturing; u32 cmoves;
++	/* build 2060: streaming capture for the video recorder. cap_stream = 1
++	 * turns the store into a ring: cap_pull adds at chead, read() takes
++	 * from ctail; when the reader is too slow the oldest data is dropped. */
++	bool cstream; u64 chead, ctail, clost;
 +	struct device *dev;
 +	void __iomem *sfr, *cmu, *gpio, *smmu, *sram, *sysreg, *gicd, *gicc;
 +	struct regmap *pmu;
@@ -1036,6 +1040,24 @@ index 000000000..d04eb1cce
 +	if (!n)
 +		return;
 +	w->cmoves++;
++	if (w->cstream) {
++		u32 i = 0;
++
++		while (i < n) {
++			u32 src = (w->clast + i) % BUF_BYTES, dst = w->chead % CAP_STORE;
++			u32 c = min3(n - i, BUF_BYTES - src, CAP_STORE - dst);
++
++			memcpy(w->cstore + dst, w->cbuf + src, c);
++			w->chead += c;
++			i += c;
++		}
++		if (w->chead - w->ctail > CAP_STORE) {
++			w->clost += w->chead - w->ctail - CAP_STORE;
++			w->ctail = w->chead - CAP_STORE;
++		}
++		w->clast = pos;
++		return;
++	}
 +	if (w->clen + n > CAP_STORE)
 +		n = CAP_STORE - w->clen;
 +	first = min_t(u32, n, BUF_BYTES - w->clast);
@@ -1055,6 +1077,8 @@ index 000000000..d04eb1cce
 +	w->clast = 0;
 +	w->cmoves = 0;
 +	w->capturing = false;
++	w->cstream = false;
++	w->chead = w->ctail = w->clost = 0;
 +	memset(w->cbuf, 0, BUF_BYTES);
 +	/* ROUTE_CTRL1 NSRC0 (bits 3:0) = 8 = UAIF0 (nsrcx_texts) */
 +	v = readl(w->sfr + ABOX_ROUTE_CTRL1);
@@ -1374,6 +1398,24 @@ index 000000000..d04eb1cce
 +	ssize_t n;
 +
 +	mutex_lock(&w->lock);
++	if (w->cstream) {
++		/* streaming: whatever arrived since the last read, never blocks */
++		size_t done = 0;
++
++		cap_pull(w);
++		len = min_t(size_t, len & ~(size_t)3, w->chead - w->ctail);
++		while (done < len) {
++			u32 at = w->ctail % CAP_STORE;
++			size_t c = min_t(size_t, len - done, CAP_STORE - at);
++
++			if (copy_to_user(ubuf + done, w->cstore + at, c))
++				break;
++			w->ctail += c;
++			done += c;
++		}
++		mutex_unlock(&w->lock);
++		return done;
++	}
 +	if (*pos >= w->clen) {
 +		mutex_unlock(&w->lock);
 +		return 0;
@@ -1402,6 +1444,34 @@ index 000000000..d04eb1cce
 +
 +	return container_of(m, struct wabox, misc);
 +}
++
++/* "1": from now on capture streams (read() takes it as it comes), "0": back
++ * to the store of one run. Reading shows mode, bytes waiting and bytes lost. */
++static ssize_t cap_stream_show(struct device *dev, struct device_attribute *a, char *buf)
++{
++	struct wabox *w = dev_to_wabox(dev);
++
++	return sysfs_emit(buf, "%d %llu %llu\n", w->cstream, w->chead - w->ctail, w->clost);
++}
++
++static ssize_t cap_stream_store(struct device *dev, struct device_attribute *a,
++				const char *buf, size_t len)
++{
++	struct wabox *w = dev_to_wabox(dev);
++	bool on;
++
++	if (kstrtobool(buf, &on))
++		return -EINVAL;
++	mutex_lock(&w->lock);
++	if (w->capturing)
++		cap_pull(w);
++	w->cstream = on;
++	w->chead = w->ctail = w->clost = 0;
++	mutex_unlock(&w->lock);
++	wlog(w, "   capture streaming %s", on ? "ON" : "off");
++	return len;
++}
++static DEVICE_ATTR_RW(cap_stream);
 +
 +static ssize_t log_show(struct device *dev, struct device_attribute *a, char *buf)
 +{
@@ -1574,6 +1644,7 @@ index 000000000..d04eb1cce
 +	&dev_attr_master_ok.attr,
 +	&dev_attr_asrc_off.attr,
 +	&dev_attr_bclk_inv.attr,
++	&dev_attr_cap_stream.attr,
 +	&dev_attr_log.attr,
 +	&dev_attr_regs.attr,
 +	NULL,

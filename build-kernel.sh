@@ -45,9 +45,9 @@ fi
 # Everything needed is built in; modules off keeps the image small.
 sed -i 's/=m$/=n/' "$BUILD/.config"
 # The boot partition is 40 MiB: drop other SoC families and subsystems the
-# S8 does not use.
+# S8 does not use. (MEDIA_SUPPORT stays: the MFC video codec needs it.)
 SLIM=(ACPI VIRTUALIZATION KVM EFI XEN SOUND SND ETHERNET
-      MEDIA_SUPPORT STAGING CAN BT NFC INFINIBAND MTD SATA_AHCI ATA
+      STAGING CAN BT NFC INFINIBAND MTD SATA_AHCI ATA
       FTRACE KPROBES DEBUG_INFO DEBUG_INFO_BTF HIBERNATION CRASH_DUMP KEXEC
       DRM_NOUVEAU DRM_AMDGPU DRM_RADEON DRM_MSM DRM_LIMA DRM_ETNAVIV DRM_TEGRA)
 for o in "${SLIM[@]}"; do "$SRC/scripts/config" --file "$BUILD/.config" -d "$o"; done

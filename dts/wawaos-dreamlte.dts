@@ -416,3 +416,78 @@
 		wawa,front-af-i2c = <&hsi2c_28>;
 	};
 };
+
+/*
+ * Hardware video codec: MFC v11 (Samsung ip_ver 15), driven by mainline
+ * s5p-mfc with the v11 variant from kernel/patches/0010. Addresses from
+ * Samsung's exynos8895.dtsi (mfc0@13CE0000, IRQ SPI 208, sysmmu_mfc0_0/1),
+ * exynos8895-pm-domains.dtsi (pd_mfc PMU 0x16484160) and cmucal-sfr.c
+ * (CMU_MFC 0x13C00000, CMU_BUSC 0x15A00000). Power domain: wawa-mfc.c.
+ * Firmware: Samsung's mfc_fw.bin in /system/lib/firmware.
+ */
+&soc {
+	wawa_mfc_pd: mfc-pd@16484160 {
+		compatible = "wawaos,exynos8895-mfc-pd";
+		reg = <0x16484160 0x20>, <0x13c00000 0x4000>, <0x15a00000 0x4000>,
+		      <0x15a80000 0x3000>, <0x13c80000 0x100>, <0x13ca0000 0x100>;
+		reg-names = "pmu", "cmu", "busc", "top", "sysmmu0", "sysmmu1";
+		clocks = <&cmu_top CLK_GOUT_CMU_MFC_BUS>;
+		clock-names = "bus";
+		#power-domain-cells = <0>;
+	};
+
+	mfc: codec@13ce0000 {
+		compatible = "samsung,exynos8895-mfc";
+		reg = <0x13ce0000 0x10000>;
+		interrupts = <GIC_SPI 208 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&cmu_top CLK_GOUT_CMU_MFC_BUS>;
+		clock-names = "mfc";
+		power-domains = <&wawa_mfc_pd>;
+	};
+};
+
+/*
+ * USB file transfer (device mode, high speed). Samsung's exynos8895.dtsi:
+ * udc usb@10C00000 (dwc3 IRQ SPI 337, is_not_vbus_pad, enable_sprs_transfer)
+ * and usbdrd_phy0 phy@10E00000 + 0x10E10000 (usbphy-refclk 0x10E50070 +
+ * 0xC, PMU USBDEV_PHY_CONTROL 0x16480704). The PHY is wawa-usbphy.c (port
+ * of Samsung's USB CAL). Clocks: CMU_FSYS0 USBTV gates (mainline
+ * clk-exynos8895). The gadget (MTP over FunctionFS) is set up by wawa-ui.
+ */
+&soc {
+	wawa_usbphy: usb-phy@10e00000 {
+		compatible = "wawaos,exynos8895-usbdrd-phy";
+		reg = <0x10e00000 0x100>, <0x10e10000 0x100>, <0x10e50070 0x10>,
+		      <0x16480704 0x4>, <0x11000000 0x4000>, <0x15a80000 0x3000>;
+		reg-names = "phy", "phy2", "refclk", "pmu", "cmu", "top";
+		clocks = <&cmu_fsys0 CLK_MOUT_FSYS0_USBDRD30_USER>,
+			 <&cmu_fsys0 CLK_GOUT_FSYS0_LHM_AXI_D_USBTV_I_CLK>,
+			 <&cmu_fsys0 CLK_GOUT_FSYS0_US_D_FSYS0_USB_ACLK>,
+			 <&cmu_fsys0 CLK_GOUT_FSYS0_XIU_D_FSYS0_USB_ACLK>,
+			 <&cmu_fsys0 CLK_GOUT_FSYS0_AXI2AHB_USB_FSYS0_ACLK>;
+		clock-names = "usbdrd30_user", "lhm_axi_d_usbtv", "us_d_usb",
+			      "xiu_d_usb", "axi2ahb_usb";
+		#phy-cells = <0>;
+	};
+
+	usb_dwc3: usb@10c00000 {
+		compatible = "snps,dwc3";
+		reg = <0x10c00000 0x10000>;
+		interrupts = <GIC_SPI 337 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&cmu_fsys0 CLK_GOUT_FSYS0_USBTV_I_USB30DRD_ACLK>,
+			 <&cmu_fsys0 CLK_GOUT_FSYS0_USBTV_I_USB30DRD_REF_CLK>,
+			 <&cmu_fsys0 CLK_GOUT_FSYS0_USBTV_I_USB30DRD_SUSPEND_CLK>;
+		clock-names = "bus_early", "ref", "suspend";
+		phys = <&wawa_usbphy>;
+		phy-names = "usb2-phy";
+		dr_mode = "peripheral";
+		maximum-speed = "high-speed";
+		/* Samsung's dwc3_phy_setup() clears both (GUSB2PHYCFG) */
+		snps,dis_u2_susphy_quirk;
+		snps,dis_enblslpm_quirk;
+		/* USB 2 LPM off: with it on (build 1932) the link cycled L1 sleep/wake
+		 * hundreds of times per copy and copies ran at 1 MB/s; off (build 1952)
+		 * a 35 MB copy takes 2-3 s */
+		snps,usb2-gadget-lpm-disable;
+	};
+};
