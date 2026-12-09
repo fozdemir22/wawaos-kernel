@@ -491,3 +491,43 @@
 		snps,usb2-gadget-lpm-disable;
 	};
 };
+
+/*
+ * Memory owned by the secure world. Mainline gives the kernel all of
+ * 0xc0000000-0xffffffff, but Samsung's exynos8895-rmem.dtsi keeps these out.
+ * Build 2026-12-09 panicked mid-way through a big MTP copy: "SError Interrupt"
+ * in __arch_copy_from_user writing a page-cache page at 0xd0000000, the first
+ * page of the secure_camera carve-out (TrustZone-protected; any normal-world
+ * access raises an SError). Small copies never reached that page.
+ * Reserved here: the regions Samsung reserves that the secure world owns from
+ * boot. Left out on purpose: camera/abox/modem/cp_ram_logging/gnss (normal
+ * world or only owned once the modem boots) and the reusable ion pools.
+ */
+
+&{/reserved-memory} {
+	dram_test@80002000 {
+		reg = <0 0x80002000 0x2000>;
+		no-map;
+	};
+
+	tima@b1000000 {
+		reg = <0 0xb1000000 0x200000>;
+		no-map;
+	};
+
+	seclog@c0000000 {
+		reg = <0 0xc0000000 0x10000>;
+		no-map;
+	};
+
+	secure_camera@d0000000 {
+		reg = <0 0xd0000000 0x1400000>;
+		no-map;
+	};
+
+	/* stock DTB has "/memreserve/ 0xe0000000 0x1900000": secure OS (t-base) */
+	tee@e0000000 {
+		reg = <0 0xe0000000 0x1900000>;
+		no-map;
+	};
+};

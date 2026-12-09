@@ -1,7 +1,7 @@
-Sources of WawaOS build 2026-12-08-1816
+Sources of WawaOS build 2026-12-09-1514
 Linux:      Linux 7.3.0-wawaos-dirty, built with Ubuntu clang version 21.1.8
             base = mainline tag v7.3 + patches/*.patch in this repo
 uniLoader:  https://github.com/ivoszbg/uniLoader commit 0bd1dd1b55420bebf6ddf24a4e46b16372ae53fb
             unmodified; build options: dreamlte_defconfig, then
             CONFIG_SIMPLE_FB off and CONFIG_LOGLEVEL=0
-Release zip sha256: 3be2a8e59502a0b5df9d1e084f759c1f705f86231bf8263a4a666404b8665b36
+Release zip sha256: 93355e5f89b99388a043e7173801b973df32ba36d8e95ff0c0b4afc96dd69741
