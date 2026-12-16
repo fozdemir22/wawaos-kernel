@@ -1,0 +1,355 @@
+WawaOS: fingerprint step 2b, secure RPMB bridge for the secure OS (after
+Samsung's scsi_srpmb.c). RPMB writes refused unless allow_write=1.
+
+diff --git a/drivers/soc/samsung/Makefile b/drivers/soc/samsung/Makefile
+index dd9f6778d..664f32295 100644
+--- a/drivers/soc/samsung/Makefile
++++ b/drivers/soc/samsung/Makefile
+@@ -22,3 +22,4 @@ obj-$(CONFIG_ARCH_EXYNOS)	+= wawa-mfc.o
+ obj-$(CONFIG_ARCH_EXYNOS)	+= wawa-usbphy.o
+ obj-$(CONFIG_ARCH_EXYNOS)	+= wawa-fpprobe.o
+ obj-$(CONFIG_ARCH_EXYNOS) += kinibi/
++obj-$(CONFIG_ARCH_EXYNOS) += wawa-srpmb.o
+diff --git a/drivers/soc/samsung/wawa-srpmb.c b/drivers/soc/samsung/wawa-srpmb.c
+new file mode 100755
+index 000000000..340a80850
+--- /dev/null
++++ b/drivers/soc/samsung/wawa-srpmb.c
+@@ -0,0 +1,337 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * wawa-srpmb: the secure world's way to the UFS RPMB (fingerprint step 2b,
++ * 2026-12-10), after Samsung's drivers/scsi/scsi_srpmb.c (Exynos 8895,
++ * GPL, Yongtaek Kwon).
++ *
++ * Samsung's secure OS (Kinibi) keeps its anti-rollback counters and secure
++ * storage in the UFS RPMB. It cannot talk to UFS itself, so at boot the
++ * kernel gives the secure monitor a shared buffer and an interrupt
++ * (SMC_SRPMB_WSM = 0x82003811, buffer phys, hwirq). When the secure world
++ * needs RPMB it fills the buffer (struct srpmb_req) and raises the
++ * interrupt; we send the RPMB frames to the RPMB well-known LUN with SCSI
++ * SECURITY PROTOCOL OUT/IN (0xEC) and set status_flag (0xBABA = done).
++ *
++ * WawaOS rule: RPMB is only READ for now. GET_WRITE_COUNTER and READ_DATA
++ * are served. WRITE_DATA is refused (answered as a failed write) and
++ * logged, unless the owner allows writes: echo 1 > /sys/bus/platform/devices/ufs-srpmb/allow_write
++ * (off at every boot).
++ *
++ * Without this, the secure OS log says "[srpmb] Driver: IPC memory request:
++ * failed" and the key manager driver (d..16) is refused with "downgrade not
++ * authorized" (build 1314, measured). Whether this fixes that is a test.
++ */
++#include <linux/arm-smccc.h>
++#include <linux/dma-mapping.h>
++#include <linux/interrupt.h>
++#include <linux/irq.h>
++#include <linux/module.h>
++#include <linux/of_irq.h>
++#include <linux/platform_device.h>
++#include <linux/slab.h>
++#include <linux/workqueue.h>
++#include <scsi/scsi.h>
++#include <scsi/scsi_device.h>
++#include <scsi/scsi_host.h>
++#include <scsi/scsi_proto.h>
++#include <scsi/scsi_common.h>
++
++#define SMC_SRPMB_WSM		0x82003811
++#define RPMB_PACKET_SIZE	512
++#define RPMB_BUF_MAX_SIZE	(32 * 1024)
++
++#define GET_WRITE_COUNTER	1
++#define WRITE_DATA		2
++#define READ_DATA		3
++
++#define RESULT_READ_REQ		0x0005
++#define PASS_STATUS		0xBABA
++
++#define WRITE_COUTNER_DATA_LEN_ERROR		0x601
++#define WRITE_COUTNER_SECURITY_OUT_ERROR	0x602
++#define WRITE_COUTNER_SECURITY_IN_ERROR		0x603
++#define WRITE_DATA_LEN_ERROR			0x604
++#define WRITE_DATA_SECURITY_OUT_ERROR		0x605
++#define WRITE_DATA_RESULT_SECURITY_OUT_ERROR	0x606
++#define WRITE_DATA_SECURITY_IN_ERROR		0x607
++#define READ_LEN_ERROR				0x608
++#define READ_DATA_SECURITY_OUT_ERROR		0x609
++#define READ_DATA_SECURITY_IN_ERROR		0x60A
++#define WAWA_WRITE_REFUSED			0x605	/* looks like a failed write to the secure world */
++#define WAWA_NO_RPMB_LUN			0x602
++
++#define SECU_PROT_UFS			0xEC
++#define SECU_PROT_SPEC_CERT_DATA	0x0001
++#define UFS_RPMB_WLUN_SCSI		49476	/* "scsi 0:0:0:49476" in boot.log */
++
++struct srpmb_req {
++	u32 cmd;
++	u32 status_flag;
++	u32 type;
++	u32 data_len;
++	u32 inlen;
++	u32 outlen;
++	u8 rpmb_data[];
++};
++
++struct rpmb_packet {
++	u16 request;
++	u16 result;
++	u16 count;
++	u16 address;
++	u32 write_counter;
++	u8 nonce[16];
++	u8 data[256];
++	u8 key_mac[32];
++	u8 stuff[196];
++};
++
++struct wsrpmb {
++	struct device *dev;
++	int irq;
++	u8 *va;
++	dma_addr_t pa;
++	struct work_struct work;
++	struct workqueue_struct *wq;
++	bool allow_write;
++	unsigned int n_count, n_read, n_write, n_refused, n_err;
++};
++
++static void swap_packet(const u8 *p, u8 *d)
++{
++	int i;
++
++	for (i = 0; i < RPMB_PACKET_SIZE; i++)
++		d[i] = p[RPMB_PACKET_SIZE - 1 - i];
++}
++
++static struct scsi_device *rpmb_sdev(void)
++{
++	struct Scsi_Host *sh = scsi_host_lookup(0);
++	struct scsi_device *sd;
++
++	if (!sh)
++		return NULL;
++	sd = scsi_device_lookup(sh, 0, 0, UFS_RPMB_WLUN_SCSI);
++	scsi_host_put(sh);
++	return sd;
++}
++
++/* one SECURITY PROTOCOL IN (in = true) or OUT command of len bytes */
++static int secu_cmd(struct wsrpmb *w, struct scsi_device *sd, bool in,
++		    struct srpmb_req *req, u32 len)
++{
++	u8 cdb[12] = { 0 };
++	u8 *buf;
++	int ret, tries;
++
++	if (len > RPMB_BUF_MAX_SIZE)
++		return -EINVAL;
++	buf = kzalloc(len, GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++	if (!in)
++		memcpy(buf, req->rpmb_data, len);
++	cdb[0] = in ? SECURITY_PROTOCOL_IN : SECURITY_PROTOCOL_OUT;
++	cdb[1] = SECU_PROT_UFS;
++	cdb[2] = SECU_PROT_SPEC_CERT_DATA >> 8;
++	cdb[3] = SECU_PROT_SPEC_CERT_DATA & 0xff;
++	cdb[6] = len >> 24;
++	cdb[7] = len >> 16;
++	cdb[8] = len >> 8;
++	cdb[9] = len;
++	/* build 1333 measured: the first OUT got CHECK CONDITION (0x2), as
++	 * expected for a fresh unit attention on the RPMB W-LUN (Samsung's
++	 * kernel clears it with REQUEST SENSE first). Retry on UNIT ATTENTION. */
++	for (tries = 0; tries < 4; tries++) {
++		struct scsi_sense_hdr sshdr = { 0 };
++		const struct scsi_exec_args args = { .sshdr = &sshdr };
++
++		ret = scsi_execute_cmd(sd, cdb, in ? REQ_OP_DRV_IN : REQ_OP_DRV_OUT,
++				       buf, len, 30 * HZ, 3, &args);
++		if (ret > 0 && scsi_sense_valid(&sshdr)) {
++			dev_info(w->dev, "SECURITY PROTOCOL %s: sense key 0x%x asc 0x%x ascq 0x%x (try %d)\n",
++				 in ? "IN" : "OUT", sshdr.sense_key, sshdr.asc, sshdr.ascq, tries + 1);
++			if (sshdr.sense_key == UNIT_ATTENTION)
++				continue;
++		}
++		break;
++	}
++	if (in && ret == 0)
++		memcpy(req->rpmb_data, buf, min(len, req->data_len));
++	kfree(buf);
++	if (ret)
++		dev_err(w->dev, "SECURITY PROTOCOL %s %u bytes: result 0x%x\n",
++			in ? "IN" : "OUT", len, ret);
++	return ret ? -EIO : 0;
++}
++
++static void wsrpmb_work(struct work_struct *ws)
++{
++	struct wsrpmb *w = container_of(ws, struct wsrpmb, work);
++	struct srpmb_req *req = (struct srpmb_req *)w->va;
++	struct rpmb_packet *pk;
++	struct scsi_device *sd;
++	u32 type = READ_ONCE(req->type), len = READ_ONCE(req->data_len);
++	u32 st;
++
++	sd = rpmb_sdev();
++	if (!sd) {
++		dev_err(w->dev, "request %u: no RPMB LUN (UFS not up yet)\n", type);
++		w->n_err++;
++		WRITE_ONCE(req->status_flag, WAWA_NO_RPMB_LUN);
++		return;
++	}
++	switch (type) {
++	case GET_WRITE_COUNTER:
++		w->n_count++;
++		if (len != RPMB_PACKET_SIZE) { st = WRITE_COUTNER_DATA_LEN_ERROR; break; }
++		if (secu_cmd(w, sd, false, req, RPMB_PACKET_SIZE)) { st = WRITE_COUTNER_SECURITY_OUT_ERROR; break; }
++		memset(req->rpmb_data, 0, len);
++		if (secu_cmd(w, sd, true, req, len)) { st = WRITE_COUTNER_SECURITY_IN_ERROR; break; }
++		st = PASS_STATUS;
++		break;
++	case READ_DATA:
++		w->n_read++;
++		if (len < RPMB_PACKET_SIZE || len > RPMB_PACKET_SIZE * 64) { st = READ_LEN_ERROR; break; }
++		if (secu_cmd(w, sd, false, req, RPMB_PACKET_SIZE)) { st = READ_DATA_SECURITY_OUT_ERROR; break; }
++		memset(req->rpmb_data, 0, len);
++		if (secu_cmd(w, sd, true, req, len)) { st = READ_DATA_SECURITY_IN_ERROR; break; }
++		st = PASS_STATUS;
++		break;
++	case WRITE_DATA:
++		if (!READ_ONCE(w->allow_write)) {
++			w->n_refused++;
++			dev_warn(w->dev, "secure world asked to WRITE RPMB (%u bytes): refused (allow_write is 0)\n", len);
++			st = WAWA_WRITE_REFUSED;
++			break;
++		}
++		w->n_write++;
++		if (len < RPMB_PACKET_SIZE || len > RPMB_PACKET_SIZE * 64) { st = WRITE_DATA_LEN_ERROR; break; }
++		if (secu_cmd(w, sd, false, req, len)) { st = WRITE_DATA_SECURITY_OUT_ERROR; break; }
++		pk = kzalloc(sizeof(*pk), GFP_KERNEL);
++		if (!pk) { st = WRITE_DATA_RESULT_SECURITY_OUT_ERROR; break; }
++		memset(req->rpmb_data, 0, len);
++		pk->request = RESULT_READ_REQ;
++		swap_packet((u8 *)pk, req->rpmb_data);
++		if (secu_cmd(w, sd, false, req, RPMB_PACKET_SIZE)) { kfree(pk); st = WRITE_DATA_RESULT_SECURITY_OUT_ERROR; break; }
++		memset(req->rpmb_data, 0, len);
++		if (secu_cmd(w, sd, true, req, RPMB_PACKET_SIZE)) { kfree(pk); st = WRITE_DATA_SECURITY_IN_ERROR; break; }
++		swap_packet(req->rpmb_data, (u8 *)pk);
++		st = pk->result == 0 ? PASS_STATUS : pk->result;
++		kfree(pk);
++		break;
++	default:
++		dev_err(w->dev, "unknown request type %u\n", type);
++		st = READ_LEN_ERROR;
++	}
++	scsi_device_put(sd);
++	if (st != PASS_STATUS)
++		w->n_err++;
++	dev_info(w->dev, "request %u (%s, %u bytes): %s 0x%x\n", type,
++		 type == GET_WRITE_COUNTER ? "write counter" : type == READ_DATA ? "read" :
++		 type == WRITE_DATA ? "write" : "?", len,
++		 st == PASS_STATUS ? "ok" : "error", st);
++	WRITE_ONCE(req->status_flag, st);
++}
++
++static irqreturn_t wsrpmb_irq(int irq, void *arg)
++{
++	struct wsrpmb *w = arg;
++
++	queue_work(w->wq, &w->work);
++	return IRQ_HANDLED;
++}
++
++static ssize_t allow_write_show(struct device *dev, struct device_attribute *a, char *buf)
++{
++	struct wsrpmb *w = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%d\n", w->allow_write);
++}
++
++static ssize_t allow_write_store(struct device *dev, struct device_attribute *a,
++				 const char *buf, size_t n)
++{
++	struct wsrpmb *w = dev_get_drvdata(dev);
++	bool v;
++
++	if (kstrtobool(buf, &v))
++		return -EINVAL;
++	WRITE_ONCE(w->allow_write, v);
++	dev_warn(dev, "RPMB writes %s\n", v ? "ALLOWED by the owner" : "refused");
++	return n;
++}
++static DEVICE_ATTR_RW(allow_write);
++
++static ssize_t stats_show(struct device *dev, struct device_attribute *a, char *buf)
++{
++	struct wsrpmb *w = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "counter %u read %u write %u refused %u errors %u\n",
++			  w->n_count, w->n_read, w->n_write, w->n_refused, w->n_err);
++}
++static DEVICE_ATTR_RO(stats);
++
++static int wsrpmb_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct arm_smccc_res res;
++	struct irq_data *d;
++	struct wsrpmb *w;
++	int ret;
++
++	w = devm_kzalloc(dev, sizeof(*w), GFP_KERNEL);
++	if (!w)
++		return -ENOMEM;
++	w->dev = dev;
++	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
++	if (ret)
++		return ret;
++	w->va = dmam_alloc_coherent(dev, sizeof(struct srpmb_req) + RPMB_BUF_MAX_SIZE,
++				    &w->pa, GFP_KERNEL);
++	if (!w->va)
++		return -ENOMEM;
++	w->irq = platform_get_irq(pdev, 0);
++	if (w->irq < 0)
++		return w->irq;
++	d = irq_get_irq_data(w->irq);
++	if (!d)
++		return -ENXIO;
++	w->wq = alloc_workqueue("srpmb_wq", WQ_MEM_RECLAIM | WQ_UNBOUND, 1);
++	if (!w->wq)
++		return -ENOMEM;
++	INIT_WORK(&w->work, wsrpmb_work);
++	platform_set_drvdata(pdev, w);
++	ret = devm_request_irq(dev, w->irq, wsrpmb_irq, IRQF_TRIGGER_RISING, "srpmb", w);
++	if (ret) {
++		destroy_workqueue(w->wq);
++		return ret;
++	}
++	arm_smccc_smc(SMC_SRPMB_WSM, w->pa, irqd_to_hwirq(d), 0, 0, 0, 0, 0, &res);
++	dev_info(dev, "shared buffer at %pad, hwirq %lu, secure monitor said 0x%lx (RPMB writes refused)\n",
++		 &w->pa, irqd_to_hwirq(d), res.a0);
++	if (res.a0) {
++		dev_err(dev, "secure monitor refused the buffer\n");
++		destroy_workqueue(w->wq);
++		return -EIO;
++	}
++	device_create_file(dev, &dev_attr_allow_write);
++	device_create_file(dev, &dev_attr_stats);
++	return 0;
++}
++
++static const struct of_device_id wsrpmb_of[] = {
++	{ .compatible = "samsung,ufs-srpmb" },
++	{ }
++};
++
++static struct platform_driver wsrpmb_driver = {
++	.probe = wsrpmb_probe,
++	.driver = {
++		.name = "wawa-srpmb",
++		.of_match_table = wsrpmb_of,
++		.suppress_bind_attrs = true,
++	},
++};
++builtin_platform_driver(wsrpmb_driver);

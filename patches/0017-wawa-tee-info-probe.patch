@@ -1,0 +1,106 @@
+WawaOS: fingerprint step 1, read-only Trustonic info fastcall (tee_info)
+
+diff --git a/drivers/soc/samsung/wawa-fpprobe.c b/drivers/soc/samsung/wawa-fpprobe.c
+--- a/drivers/soc/samsung/wawa-fpprobe.c
++++ b/drivers/soc/samsung/wawa-fpprobe.c
+@@ -27,6 +27,7 @@
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/regmap.h>
++#include <linux/smp.h>
+ 
+ struct wfp {
+ 	struct device *dev;
+@@ -35,9 +36,83 @@
+ 	struct regmap *sysreg;
+ 	u32 sysreg_off;
+ 	char res[512];
++	char tee[768];
+ 	struct mutex lock;
+ };
+ 
++/*
++ * Fingerprint step 1 (2026-12-10, owner's go, crash accepted): ask Samsung's
++ * secure OS (Trustonic Kinibi 400, as in LineageOS universal8895
++ * drivers/gud/gud-exynos8895_kinibi400) "who are you" with the read-only
++ * MC_FC_INFO fastcall: x0 = 0xFF000002 (MC_FC_STD64(2)), x1 = ext info id.
++ * Answer: x0 resp, x1 ret (0 = OK), x2 state (0 not initialised,
++ * 1 bad init, 2 initialised, 3 halted), x3 ext info. Kinibi's driver issues
++ * fastcalls on its active core, CPU 0 at start, so we do the same. Nothing
++ * is initialised or changed in the secure world.
++ */
++struct wtee_fc { u64 r[4]; };
++
++static void wtee_smc(void *arg)
++{
++	struct wtee_fc *f = arg;
++	register u64 x0 asm("x0") = f->r[0];
++	register u64 x1 asm("x1") = f->r[1];
++	register u64 x2 asm("x2") = f->r[2];
++	register u64 x3 asm("x3") = f->r[3];
++
++	asm volatile("smc #0"
++		     : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
++		     :
++		     : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
++		       "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++	f->r[0] = x0; f->r[1] = x1; f->r[2] = x2; f->r[3] = x3;
++}
++
++static ssize_t tee_info_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct wfp *w = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%s", w->tee[0] ? w->tee : "not run\n");
++}
++
++static ssize_t tee_info_store(struct device *dev, struct device_attribute *attr,
++			      const char *buf, size_t count)
++{
++	static const struct { u32 id; const char *name; } q[] = {
++		{ 0, "MCI version" }, { 1, "flags" }, { 18, "MC status" },
++	};
++	struct wfp *w = dev_get_drvdata(dev);
++	int n = 0, ok = 0;
++
++	if (count < 1 || buf[0] != '1')
++		return -EINVAL;
++	mutex_lock(&w->lock);
++	for (int i = 0; i < ARRAY_SIZE(q); i++) {
++		struct wtee_fc f = { { 0xFF000002u, q[i].id, 0, 0 } };
++		int rc;
++
++		dev_emerg(dev, "tee probe: info fastcall 0xFF000002 id %u (%s) on CPU 0 next\n", q[i].id, q[i].name);
++		mdelay(20);    /* let the line reach the log before a possible crash */
++		rc = smp_call_function_single(0, wtee_smc, &f, 1);
++		dev_emerg(dev, "tee probe: id %u -> rc %d x0 0x%llx x1 0x%llx x2 0x%llx x3 0x%llx\n",
++			  q[i].id, rc, f.r[0], f.r[1], f.r[2], f.r[3]);
++		n += scnprintf(w->tee + n, sizeof(w->tee) - n,
++			       "%s (id %u): rc %d resp 0x%08llx ret 0x%llx state 0x%llx ext 0x%08llx\n",
++			       q[i].name, q[i].id, rc, f.r[0], f.r[1], f.r[2], f.r[3]);
++		if (!rc && (u32)f.r[1] == 0) {
++			ok++;
++			if (q[i].id == 0)
++				n += scnprintf(w->tee + n, sizeof(w->tee) - n,
++					       "  MCI version %llu.%llu\n", (f.r[3] >> 16) & 0xffff, f.r[3] & 0xffff);
++		}
++	}
++	n += scnprintf(w->tee + n, sizeof(w->tee) - n, ok ? "answered: the secure OS replied (%d of %d)\n"
++		       : "no OK answer (%d of %d)\n", ok, (int)ARRAY_SIZE(q));
++	mutex_unlock(&w->lock);
++	return count;
++}
++static DEVICE_ATTR_RW(tee_info);
++
+ static ssize_t probe_show(struct device *dev, struct device_attribute *attr, char *buf)
+ {
+ 	struct wfp *w = dev_get_drvdata(dev);
+@@ -113,6 +188,8 @@
+ 		w->sysreg = NULL;
+ 	platform_set_drvdata(pdev, w);
+ 	dev_info(dev, "fingerprint SPI probe ready (read-only, on request)\n");
++	if (device_create_file(dev, &dev_attr_tee_info))
++		dev_warn(dev, "no tee_info attribute\n");
+ 	return device_create_file(dev, &dev_attr_probe);
+ }
+ 

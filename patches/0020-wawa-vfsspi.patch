@@ -1,0 +1,516 @@
+WawaOS: fingerprint step 3, /dev/vfsspi for the Synaptics sensor (after Samsung
+vfs8xxx.c, secure mode: power, USI00 clocks, DRDY signal; no SPI).
+
+diff --git a/drivers/soc/samsung/Makefile b/drivers/soc/samsung/Makefile
+index 664f32295..27d58e11b 100644
+--- a/drivers/soc/samsung/Makefile
++++ b/drivers/soc/samsung/Makefile
+@@ -23,3 +23,4 @@ obj-$(CONFIG_ARCH_EXYNOS)	+= wawa-usbphy.o
+ obj-$(CONFIG_ARCH_EXYNOS)	+= wawa-fpprobe.o
+ obj-$(CONFIG_ARCH_EXYNOS) += kinibi/
+ obj-$(CONFIG_ARCH_EXYNOS) += wawa-srpmb.o
++obj-$(CONFIG_ARCH_EXYNOS) += wawa-vfsspi.o
+diff --git a/drivers/soc/samsung/wawa-vfsspi.c b/drivers/soc/samsung/wawa-vfsspi.c
+new file mode 100755
+index 000000000..fee7baeda
+--- /dev/null
++++ b/drivers/soc/samsung/wawa-vfsspi.c
+@@ -0,0 +1,498 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * wawa-vfsspi: /dev/vfsspi for the Galaxy S8's Synaptics fingerprint sensor
++ * (fingerprint step 3, 2026-12-10), after Samsung's drivers/fingerprint/
++ * vfs8xxx.c built with ENABLE_SENSORS_FPRINT_SECURE (GPL, Synaptics/Samsung).
++ *
++ * On the S8 the sensor's SPI (USI00, 0x10440000) belongs to the secure world:
++ * reading its registers from Linux faults (measured, build 1228). The secure
++ * OS's fingerprint trustlet does all SPI itself. Linux only:
++ *   - powers the sensor (LDO enable GPIO gpj1-6),
++ *   - turns USI00's clocks on/off when the library asks (SET_CLK /
++ *     DISABLE_SPI_CLOCK; 26 MHz like stock, set in the device tree),
++ *   - muxes the SPI pins (gpd1-0..3) and the finger-detect pin (gpa1-3),
++ *   - sends the library's process a signal when the sensor raises DRDY,
++ *   - tells the secure monitor to park chip select on power off
++ *     (MC_FC_FP_CS_SET, as stock does).
++ * There is no SPI read/write path here at all.
++ *
++ * Same ioctls and sysfs (/sys/class/fingerprint/fingerprint/{type_check,
++ * vendor,name,adm,bfs_values}) as stock, because Samsung's closed
++ * libbauthserver uses them. Every ioctl is logged (dev_info) for now.
++ */
++#include <linux/arm-smccc.h>
++#include <linux/cdev.h>
++#include <linux/clk.h>
++#include <linux/fs.h>
++#include <linux/gpio/consumer.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/pinctrl/consumer.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/pid.h>
++#include <linux/platform_device.h>
++#include <linux/sched/signal.h>
++#include <linux/slab.h>
++#include <linux/uaccess.h>
++
++#define VFSSPI_IOCTL_MAGIC 'k'
++#define VFSSPI_IOCTL_DEVICE_RESET		_IO(VFSSPI_IOCTL_MAGIC, 2)
++#define VFSSPI_IOCTL_SET_CLK			_IOW(VFSSPI_IOCTL_MAGIC, 3, unsigned int)
++#define VFSSPI_IOCTL_CHECK_DRDY			_IO(VFSSPI_IOCTL_MAGIC, 4)
++#define VFSSPI_IOCTL_REGISTER_DRDY_SIGNAL	_IOW(VFSSPI_IOCTL_MAGIC, 5, unsigned int)
++#define VFSSPI_IOCTL_SET_DRDY_INT		_IOW(VFSSPI_IOCTL_MAGIC, 8, unsigned int)
++#define VFSSPI_IOCTL_DEVICE_SUSPEND		_IO(VFSSPI_IOCTL_MAGIC, 9)
++#define VFSSPI_IOCTL_STREAM_READ_START		_IOW(VFSSPI_IOCTL_MAGIC, 10, unsigned int)
++#define VFSSPI_IOCTL_STREAM_READ_STOP		_IO(VFSSPI_IOCTL_MAGIC, 11)
++#define VFSSPI_IOCTL_POWER_ON			_IO(VFSSPI_IOCTL_MAGIC, 13)
++#define VFSSPI_IOCTL_POWER_OFF			_IO(VFSSPI_IOCTL_MAGIC, 14)
++#define VFSSPI_IOCTL_DISABLE_SPI_CLOCK		_IO(VFSSPI_IOCTL_MAGIC, 15)
++#define VFSSPI_IOCTL_SET_SPI_CONFIGURATION	_IO(VFSSPI_IOCTL_MAGIC, 16)
++#define VFSSPI_IOCTL_RESET_SPI_CONFIGURATION	_IO(VFSSPI_IOCTL_MAGIC, 17)
++#define VFSSPI_IOCTL_CPU_SPEEDUP		_IOW(VFSSPI_IOCTL_MAGIC, 19, unsigned int)
++#define VFSSPI_IOCTL_SET_SENSOR_TYPE		_IOW(VFSSPI_IOCTL_MAGIC, 20, unsigned int)
++#define VFSSPI_IOCTL_SET_LOCKSCREEN		_IOW(VFSSPI_IOCTL_MAGIC, 22, unsigned int)
++#define VFSSPI_IOCTL_POWER_CONTROL		_IOW(VFSSPI_IOCTL_MAGIC, 23, unsigned int)
++#define VFSSPI_IOCTL_GET_SENSOR_ORIENT		_IOR(VFSSPI_IOCTL_MAGIC, 18, unsigned int)
++
++#define MC_FC_FP_CS_SET		0x83000027
++#define SPI_SPEED		13000000	/* stock MAX_BAUD_RATE; USI clock = 2x */
++
++/* sensor type (stock fingerprint.h): -2 ooo .. 6 cpid */
++static const char *const sensor_status[] = { "ooo", "unknown", "failed", "viper",
++	"raptor", "egis", "viper_wog", "namsan", "cpid" };
++#define SENSOR_OOO	-2
++#define SENSOR_UNKNOWN	-1
++#define SENSOR_FAILED	0
++#define SENSOR_MAXIMUM	7
++
++struct reg_signal {
++	int user_pid;
++	int signal_id;
++};
++
++struct wvfs {
++	struct device *dev;
++	struct gpio_desc *drdy, *ldo, *sleep;
++	struct clk *pclk, *sclk;
++	int irq;
++	dev_t devt;
++	struct cdev cdev;
++	struct class *cls, *fpcls;
++	struct device *node, *fpdev;
++	struct mutex lock;
++	spinlock_t irq_lock;
++	bool opened, ldo_on, clk_on, irq_on, lockscreen;
++	struct pid *pid;
++	int sig;
++	int sensortype;
++	u32 orient, adm;
++	const char *chipid;
++	unsigned int n_irq, n_sig;
++	/* build 1718 measured GPD1 CON = 0x21220000 while the secure OS ran:
++	 * the SPI pins gpd1-0..3 were plain inputs (function 0), not SPI
++	 * (function 2 from spi2_bus). The pins are put back to spi2_bus at every
++	 * power on (two identical pinctrl states, switched, so the pinctrl core
++	 * really writes them) and GPD1 is logged around it. */
++	struct pinctrl *pc;
++	struct pinctrl_state *ps[2];
++	int ps_cur;
++	void __iomem *gpd1;
++};
++
++static struct wvfs *g;
++
++static void wvfs_signal(struct wvfs *w)
++{
++	struct pid *p = READ_ONCE(w->pid);
++
++	if (!p || !w->sig) {
++		dev_warn(w->dev, "finger detected, but nobody registered for the signal\n");
++		return;
++	}
++	if (kill_pid(p, w->sig, 1) < 0)
++		dev_err(w->dev, "could not send signal %d\n", w->sig);
++	else
++		w->n_sig++;
++}
++
++static irqreturn_t wvfs_irq(int irq, void *arg)
++{
++	struct wvfs *w = arg;
++	bool send = false;
++
++	/* an edge that happened while disabled is replayed at enable: only
++	 * act if DRDY is really high now (stock does the same) */
++	if (gpiod_get_value(w->drdy) != 1)
++		return IRQ_HANDLED;
++	spin_lock(&w->irq_lock);
++	if (w->irq_on) {
++		disable_irq_nosync(irq);
++		w->irq_on = false;
++		send = true;
++	}
++	spin_unlock(&w->irq_lock);
++	if (send) {
++		w->n_irq++;
++		wvfs_signal(w);
++	}
++	return IRQ_HANDLED;
++}
++
++static void wvfs_irq_set(struct wvfs *w, bool on)
++{
++	unsigned long f;
++
++	spin_lock_irqsave(&w->irq_lock, f);
++	if (on && !w->irq_on) {
++		enable_irq(w->irq);
++		w->irq_on = true;
++	} else if (!on && w->irq_on) {
++		disable_irq_nosync(w->irq);
++		w->irq_on = false;
++	}
++	spin_unlock_irqrestore(&w->irq_lock, f);
++}
++
++#define GPD1_PHYS 0x104d0020  /* PERIC0 pinctrl bank gpd1: CON DAT PUD DRV */
++static void wvfs_gpd1_log(struct wvfs *w, const char *when)
++{
++	if (w->gpd1)
++		dev_info(w->dev, "SPI pins %s: gpd1 con %08x pud %08x drv %08x\n", when,
++			 readl(w->gpd1), readl(w->gpd1 + 8), readl(w->gpd1 + 12));
++}
++static void wvfs_spi_pins(struct wvfs *w)
++{
++	int r;
++
++	if (!w->pc || !w->ps[0] || !w->ps[1])
++		return;
++	wvfs_gpd1_log(w, "before");
++	w->ps_cur ^= 1;
++	r = pinctrl_select_state(w->pc, w->ps[w->ps_cur]);
++	if (r)
++		dev_warn(w->dev, "SPI pins: select failed %d\n", r);
++	wvfs_gpd1_log(w, "after");
++}
++
++static void wvfs_power(struct wvfs *w, bool on)
++{
++	if (on)
++		wvfs_spi_pins(w);
++	if (!on) {
++		struct arm_smccc_res res;
++
++		arm_smccc_smc(MC_FC_FP_CS_SET, 0, 0, 0, 0, 0, 0, 0, &res);
++		dev_info(w->dev, "cs_set smc -> 0x%lx\n", res.a0);
++	}
++	/* like stock vfsspi_regulator_onoff: the sensor's sleep pin (boards
++	 * rev04/05 only; not connected on rev06) goes high before the LDO and
++	 * low after it */
++	if (on && w->sleep)
++		gpiod_set_value(w->sleep, 1);
++	gpiod_set_value(w->ldo, on);
++	if (!on && w->sleep)
++		gpiod_set_value(w->sleep, 0);
++	w->ldo_on = on;
++	dev_info(w->dev, "sensor power %s\n", on ? "on" : "off");
++	if (!on)
++		wvfs_gpd1_log(w, "after power off");
++}
++
++static int wvfs_clk(struct wvfs *w, bool on)
++{
++	int r = 0;
++
++	if (on && !w->clk_on) {
++		r = clk_prepare_enable(w->pclk);
++		if (!r) {
++			r = clk_prepare_enable(w->sclk);
++			if (r)
++				clk_disable_unprepare(w->pclk);
++		}
++		if (!r)
++			w->clk_on = true;
++		dev_info(w->dev, "SPI clocks on (%d), USI00 clock %lu Hz\n", r, clk_get_rate(w->sclk));
++	} else if (!on && w->clk_on) {
++		clk_disable_unprepare(w->sclk);
++		clk_disable_unprepare(w->pclk);
++		w->clk_on = false;
++		dev_info(w->dev, "SPI clocks off\n");
++	}
++	return r;
++}
++
++static long wvfs_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
++{
++	struct wvfs *w = f->private_data;
++	void __user *u = (void __user *)arg;
++	unsigned int v = 0;
++	unsigned short s = 0;
++	long r = 0;
++
++	if (_IOC_TYPE(cmd) != VFSSPI_IOCTL_MAGIC)
++		return -ENOTTY;
++	mutex_lock(&w->lock);
++	switch (cmd) {
++	case VFSSPI_IOCTL_DEVICE_RESET:
++	case VFSSPI_IOCTL_DEVICE_SUSPEND:
++	case VFSSPI_IOCTL_SET_SPI_CONFIGURATION:
++	case VFSSPI_IOCTL_RESET_SPI_CONFIGURATION:
++		dev_info(w->dev, "ioctl nr %u (nothing to do)\n", _IOC_NR(cmd));
++		break;
++	case VFSSPI_IOCTL_SET_CLK:
++		if (copy_from_user(&s, u, sizeof(s))) { r = -EFAULT; break; }
++		dev_info(w->dev, "SET_CLK %u\n", s);
++		r = wvfs_clk(w, true);
++		break;
++	case VFSSPI_IOCTL_DISABLE_SPI_CLOCK:
++		dev_info(w->dev, "DISABLE_SPI_CLOCK\n");
++		wvfs_clk(w, false);
++		break;
++	case VFSSPI_IOCTL_REGISTER_DRDY_SIGNAL: {
++		struct reg_signal rs;
++		struct pid *p, *old;
++
++		if (copy_from_user(&rs, u, sizeof(rs))) { r = -EFAULT; break; }
++		p = find_get_pid(rs.user_pid);
++		if (!p) { r = -ENODEV; break; }
++		old = xchg(&w->pid, p);
++		put_pid(old);
++		w->sig = rs.signal_id;
++		dev_info(w->dev, "REGISTER_DRDY_SIGNAL pid %d signal %d\n", rs.user_pid, rs.signal_id);
++		break;
++	}
++	case VFSSPI_IOCTL_SET_DRDY_INT:
++		if (copy_from_user(&s, u, sizeof(s))) { r = -EFAULT; break; }
++		dev_info(w->dev, "SET_DRDY_INT %u (DRDY now %d)\n", s, gpiod_get_value(w->drdy));
++		wvfs_irq_set(w, s != 0);
++		if (s && gpiod_get_value(w->drdy) == 1) {
++			wvfs_irq_set(w, false);
++			wvfs_signal(w);
++		}
++		break;
++	case VFSSPI_IOCTL_POWER_ON:
++		if (!w->ldo_on)
++			wvfs_power(w, true);
++		break;
++	case VFSSPI_IOCTL_POWER_OFF:
++		if (w->ldo_on)
++			wvfs_power(w, false);
++		break;
++	case VFSSPI_IOCTL_POWER_CONTROL:
++		if (copy_from_user(&v, u, sizeof(v))) { r = -EFAULT; break; }
++		wvfs_power(w, v != 0);
++		break;
++	case VFSSPI_IOCTL_CPU_SPEEDUP:
++		if (copy_from_user(&v, u, sizeof(v))) { r = -EFAULT; break; }
++		dev_info(w->dev, "CPU_SPEEDUP %u (ignored)\n", v);
++		break;
++	case VFSSPI_IOCTL_SET_SENSOR_TYPE:
++		if (copy_from_user(&v, u, sizeof(v))) { r = -EFAULT; break; }
++		if ((int)v >= SENSOR_OOO && (int)v < SENSOR_MAXIMUM) {
++			if (!((int)v == SENSOR_OOO && w->sensortype == SENSOR_FAILED))
++				w->sensortype = (int)v;
++		} else {
++			w->sensortype = SENSOR_UNKNOWN;
++		}
++		dev_info(w->dev, "SET_SENSOR_TYPE %d = %s\n", (int)v, sensor_status[w->sensortype + 2]);
++		break;
++	case VFSSPI_IOCTL_SET_LOCKSCREEN:
++		if (copy_from_user(&v, u, sizeof(v))) { r = -EFAULT; break; }
++		w->lockscreen = v != 0;
++		dev_info(w->dev, "SET_LOCKSCREEN %u\n", v);
++		break;
++	case VFSSPI_IOCTL_GET_SENSOR_ORIENT:
++		if (copy_to_user(u, &w->orient, sizeof(w->orient)))
++			r = -EFAULT;
++		break;
++	default:
++		dev_info(w->dev, "unknown ioctl 0x%x\n", cmd);
++		r = -EFAULT;		/* stock answers unknown ioctls this way */
++	}
++	mutex_unlock(&w->lock);
++	return r;
++}
++
++static int wvfs_open(struct inode *i, struct file *f)
++{
++	struct wvfs *w = container_of(i->i_cdev, struct wvfs, cdev);
++	int r = 0;
++
++	mutex_lock(&w->lock);
++	if (w->opened)
++		r = -EBUSY;
++	else
++		w->opened = true;
++	mutex_unlock(&w->lock);
++	if (r)
++		return r;
++	f->private_data = w;
++	dev_info(w->dev, "opened by %s (%d)\n", current->comm, task_pid_nr(current));
++	return nonseekable_open(i, f);
++}
++
++static int wvfs_release(struct inode *i, struct file *f)
++{
++	struct wvfs *w = f->private_data;
++
++	mutex_lock(&w->lock);
++	wvfs_irq_set(w, false);
++	if (w->ldo_on)
++		wvfs_power(w, false);
++	wvfs_clk(w, false);
++	put_pid(xchg(&w->pid, NULL));
++	w->opened = false;
++	mutex_unlock(&w->lock);
++	dev_info(w->dev, "closed\n");
++	return 0;
++}
++
++static const struct file_operations wvfs_fops = {
++	.owner = THIS_MODULE,
++	.unlocked_ioctl = wvfs_ioctl,
++	.compat_ioctl = wvfs_ioctl,
++	.open = wvfs_open,
++	.release = wvfs_release,
++};
++
++static ssize_t type_check_show(struct device *d, struct device_attribute *a, char *b)
++{
++	return sysfs_emit(b, "%d\n", g->sensortype);
++}
++static ssize_t vendor_show(struct device *d, struct device_attribute *a, char *b)
++{
++	return sysfs_emit(b, "SYNAPTICS\n");
++}
++static ssize_t name_show(struct device *d, struct device_attribute *a, char *b)
++{
++	return sysfs_emit(b, "%s\n", g->chipid);
++}
++static ssize_t adm_show(struct device *d, struct device_attribute *a, char *b)
++{
++	return sysfs_emit(b, "%u\n", g->adm);
++}
++static ssize_t bfs_values_show(struct device *d, struct device_attribute *a, char *b)
++{
++	return sysfs_emit(b, "\"FP_SPICLK\":\"%d\"\n", SPI_SPEED);
++}
++/* WawaOS: what the driver saw, for the test log */
++static ssize_t wawa_state_show(struct device *d, struct device_attribute *a, char *b)
++{
++	return sysfs_emit(b, "power %d clocks %d irq %d drdy %d interrupts %u signals %u type %s lockscreen %d\n",
++			  g->ldo_on, g->clk_on, g->irq_on, gpiod_get_value(g->drdy),
++			  g->n_irq, g->n_sig, sensor_status[g->sensortype + 2], g->lockscreen);
++}
++static DEVICE_ATTR_RO(type_check);
++static DEVICE_ATTR_RO(vendor);
++static DEVICE_ATTR_RO(name);
++static DEVICE_ATTR_RO(adm);
++static DEVICE_ATTR_RO(bfs_values);
++static DEVICE_ATTR_RO(wawa_state);
++static struct attribute *fp_attrs[] = {
++	&dev_attr_type_check.attr, &dev_attr_vendor.attr, &dev_attr_name.attr,
++	&dev_attr_adm.attr, &dev_attr_bfs_values.attr, &dev_attr_wawa_state.attr, NULL
++};
++ATTRIBUTE_GROUPS(fp);
++
++static int wvfs_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct wvfs *w;
++	int r;
++
++	w = devm_kzalloc(dev, sizeof(*w), GFP_KERNEL);
++	if (!w)
++		return -ENOMEM;
++	w->dev = dev;
++	mutex_init(&w->lock);
++	spin_lock_init(&w->irq_lock);
++	w->sensortype = SENSOR_UNKNOWN;
++	if (of_property_read_string(dev->of_node, "wawaos,chipid", &w->chipid))
++		w->chipid = "NAMSAN";
++	of_property_read_u32(dev->of_node, "wawaos,orient", &w->orient);
++	if (of_property_read_u32(dev->of_node, "wawaos,wog", &w->adm))
++		w->adm = 1;
++	w->ldo = devm_gpiod_get(dev, "ldo", GPIOD_OUT_LOW);
++	if (IS_ERR(w->ldo))
++		return dev_err_probe(dev, PTR_ERR(w->ldo), "ldo gpio\n");
++	w->sleep = devm_gpiod_get_optional(dev, "sleep", GPIOD_OUT_LOW);
++	if (IS_ERR(w->sleep))
++		return dev_err_probe(dev, PTR_ERR(w->sleep), "sleep gpio\n");
++	w->pc = devm_pinctrl_get(dev);
++	if (IS_ERR(w->pc)) {
++		w->pc = NULL;
++	} else {
++		w->ps[0] = pinctrl_lookup_state(w->pc, PINCTRL_STATE_DEFAULT);
++		w->ps[1] = pinctrl_lookup_state(w->pc, "active");
++		if (IS_ERR(w->ps[0]) || IS_ERR(w->ps[1]))
++			w->ps[0] = w->ps[1] = NULL;
++	}
++	w->gpd1 = devm_ioremap(dev, GPD1_PHYS, 0x10);
++	wvfs_gpd1_log(w, "at probe");
++	w->drdy = devm_gpiod_get(dev, "drdy", GPIOD_IN);
++	if (IS_ERR(w->drdy))
++		return dev_err_probe(dev, PTR_ERR(w->drdy), "drdy gpio\n");
++	w->pclk = devm_clk_get(dev, "pclk");
++	if (IS_ERR(w->pclk))
++		return dev_err_probe(dev, PTR_ERR(w->pclk), "pclk\n");
++	w->sclk = devm_clk_get(dev, "sclk");
++	if (IS_ERR(w->sclk))
++		return dev_err_probe(dev, PTR_ERR(w->sclk), "sclk\n");
++	w->irq = gpiod_to_irq(w->drdy);
++	if (w->irq < 0)
++		return dev_err_probe(dev, w->irq, "drdy irq\n");
++	irq_set_status_flags(w->irq, IRQ_NOAUTOEN);
++	r = devm_request_irq(dev, w->irq, wvfs_irq, IRQF_TRIGGER_RISING, "vfsspi_irq", w);
++	if (r)
++		return dev_err_probe(dev, r, "request irq\n");
++	g = w;
++
++	r = alloc_chrdev_region(&w->devt, 0, 1, "validity_fingerprint");
++	if (r)
++		return r;
++	cdev_init(&w->cdev, &wvfs_fops);
++	r = cdev_add(&w->cdev, w->devt, 1);
++	if (r)
++		goto err_region;
++	w->cls = class_create("validity_fingerprint");
++	if (IS_ERR(w->cls)) { r = PTR_ERR(w->cls); goto err_cdev; }
++	w->node = device_create(w->cls, dev, w->devt, w, "vfsspi");
++	if (IS_ERR(w->node)) { r = PTR_ERR(w->node); goto err_cls; }
++	w->fpcls = class_create("fingerprint");
++	if (IS_ERR(w->fpcls)) { r = PTR_ERR(w->fpcls); goto err_node; }
++	w->fpdev = device_create_with_groups(w->fpcls, dev, 0, w, fp_groups, "fingerprint");
++	if (IS_ERR(w->fpdev)) { r = PTR_ERR(w->fpdev); goto err_fpcls; }
++	platform_set_drvdata(pdev, w);
++	dev_info(dev, "/dev/vfsspi ready: %s, DRDY now %d, USI00 clock %lu Hz (SPI stays with the secure OS)\n",
++		 w->chipid, gpiod_get_value(w->drdy), clk_get_rate(w->sclk));
++	return 0;
++
++err_fpcls:
++	class_destroy(w->fpcls);
++err_node:
++	device_destroy(w->cls, w->devt);
++err_cls:
++	class_destroy(w->cls);
++err_cdev:
++	cdev_del(&w->cdev);
++err_region:
++	unregister_chrdev_region(w->devt, 1);
++	return r;
++}
++
++static const struct of_device_id wvfs_of[] = {
++	{ .compatible = "wawaos,vfsspi" },
++	{ }
++};
++
++static struct platform_driver wvfs_driver = {
++	.probe = wvfs_probe,
++	.driver = {
++		.name = "wawa-vfsspi",
++		.of_match_table = wvfs_of,
++		.suppress_bind_attrs = true,
++	},
++};
++builtin_platform_driver(wvfs_driver);

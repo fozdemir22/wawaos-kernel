@@ -1,0 +1,143 @@
+diff --git a/drivers/soc/samsung/Makefile b/drivers/soc/samsung/Makefile
+index 30e8a05..993d754 100644
+--- a/drivers/soc/samsung/Makefile
++++ b/drivers/soc/samsung/Makefile
+@@ -20,3 +20,4 @@ obj-$(CONFIG_ARCH_EXYNOS)	+= wawa-scanout.o
+ obj-$(CONFIG_ARCH_EXYNOS)	+= wawa-cam.o
+ obj-$(CONFIG_ARCH_EXYNOS)	+= wawa-mfc.o
+ obj-$(CONFIG_ARCH_EXYNOS)	+= wawa-usbphy.o
++obj-$(CONFIG_ARCH_EXYNOS)	+= wawa-fpprobe.o
+diff --git a/drivers/soc/samsung/wawa-fpprobe.c b/drivers/soc/samsung/wawa-fpprobe.c
+new file mode 100644
+index 0000000..eb3617f
+--- /dev/null
++++ b/drivers/soc/samsung/wawa-fpprobe.c
+@@ -0,0 +1,128 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * wawa-fpprobe: is the fingerprint sensor's SPI block reachable from Linux?
++ *
++ * Galaxy S8 (Samsung dreamlte_fingerprint-sensor_09/10.dtsi): Synaptics
++ * VFS8xxx on spi_2 = USI00 at 0x10440000, node marked "secure-mode"; retail
++ * kernels leave the SPI to the Trustonic secure OS. If the bootloader's
++ * firewall (TZPC) gives that block to the secure world, a read from Linux
++ * is refused by the bus and the phone crashes. The device owner approved
++ * this READ-ONLY test on 2026-12-10, crash accepted. Nothing is written to
++ * the SPI block. Writing "1" to the probe attribute:
++ *   1. reads the USI00 mode (PERIC0 sysreg 0x1000, safe: the same sysreg
++ *      the USI driver already programs for USI05/USI10),
++ *   2. switches on USI00's two clocks (a gated block could also fault),
++ *   3. reads SPI registers 0x00 (CH_CFG), 0x04 (CLK_CFG, unused on newer
++ *      IPs), 0x08 (MODE_CFG), 0x0C (CS_REG), 0x14 (SPI_STATUS), one by one,
++ *      logging each before and after at KERN_EMERG so the last line before
++ *      a crash lands in the previous-boot log,
++ *   4. switches the clocks off again.
++ * Reading the attribute gives the last result.
++ */
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/mfd/syscon.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++
++struct wfp {
++	struct device *dev;
++	void __iomem *base;
++	struct clk *pclk, *sclk;
++	struct regmap *sysreg;
++	u32 sysreg_off;
++	char res[512];
++	struct mutex lock;
++};
++
++static ssize_t probe_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct wfp *w = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%s", w->res[0] ? w->res : "not run\n");
++}
++
++static ssize_t probe_store(struct device *dev, struct device_attribute *attr,
++			   const char *buf, size_t count)
++{
++	static const u8 regs[] = { 0x00, 0x04, 0x08, 0x0C, 0x14 };
++	struct wfp *w = dev_get_drvdata(dev);
++	unsigned int conf = 0;
++	int n = 0, r1, r2, rc;
++
++	if (count < 1 || buf[0] != '1')
++		return -EINVAL;
++	mutex_lock(&w->lock);
++	rc = w->sysreg ? regmap_read(w->sysreg, w->sysreg_off, &conf) : -ENODEV;
++	n += scnprintf(w->res + n, sizeof(w->res) - n,
++		       "USI00 SW_CONF (PERIC0 sysreg 0x%x) = 0x%08x (ret %d)\n", w->sysreg_off, conf, rc);
++	dev_emerg(dev, "fp probe: USI00 SW_CONF = 0x%08x (ret %d)\n", conf, rc);
++	r1 = clk_prepare_enable(w->pclk);
++	r2 = clk_prepare_enable(w->sclk);
++	n += scnprintf(w->res + n, sizeof(w->res) - n, "clocks on: pclk %d sclk %d\n", r1, r2);
++	dev_emerg(dev, "fp probe: clocks on (pclk %d, sclk %d); reading 0x10440000 next. A crash now = the block belongs to the secure world\n", r1, r2);
++	mdelay(20);    /* let the console / pstore take the line */
++	for (int i = 0; i < ARRAY_SIZE(regs); i++) {
++		u32 v;
++
++		dev_emerg(dev, "fp probe: reading SPI reg 0x%02x\n", regs[i]);
++		v = readl(w->base + regs[i]);
++		dsb(sy);
++		dev_emerg(dev, "fp probe: SPI reg 0x%02x = 0x%08x\n", regs[i], v);
++		n += scnprintf(w->res + n, sizeof(w->res) - n, "SPI reg 0x%02x = 0x%08x\n", regs[i], v);
++	}
++	n += scnprintf(w->res + n, sizeof(w->res) - n, "read OK: Linux can reach the SPI block\n");
++	if (!r2)
++		clk_disable_unprepare(w->sclk);
++	if (!r1)
++		clk_disable_unprepare(w->pclk);
++	mutex_unlock(&w->lock);
++	return count;
++}
++static DEVICE_ATTR_RW(probe);
++
++static int wfp_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct resource *res;
++	struct wfp *w;
++
++	w = devm_kzalloc(dev, sizeof(*w), GFP_KERNEL);
++	if (!w)
++		return -ENOMEM;
++	w->dev = dev;
++	mutex_init(&w->lock);
++	/* map only: no access until the attribute is written */
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	if (!res)
++		return -EINVAL;
++	w->base = devm_ioremap(dev, res->start, resource_size(res));
++	if (!w->base)
++		return -ENOMEM;
++	w->pclk = devm_clk_get(dev, "pclk");
++	if (IS_ERR(w->pclk))
++		return dev_err_probe(dev, PTR_ERR(w->pclk), "pclk\n");
++	w->sclk = devm_clk_get(dev, "ipclk");
++	if (IS_ERR(w->sclk))
++		return dev_err_probe(dev, PTR_ERR(w->sclk), "ipclk\n");
++	w->sysreg = syscon_regmap_lookup_by_phandle_args(dev->of_node, "samsung,sysreg", 1, &w->sysreg_off);
++	if (IS_ERR(w->sysreg))
++		w->sysreg = NULL;
++	platform_set_drvdata(pdev, w);
++	dev_info(dev, "fingerprint SPI probe ready (read-only, on request)\n");
++	return device_create_file(dev, &dev_attr_probe);
++}
++
++static const struct of_device_id wfp_of[] = {
++	{ .compatible = "wawaos,fp-spi-probe" },
++	{ }
++};
++
++static struct platform_driver wfp_driver = {
++	.probe = wfp_probe,
++	.driver = { .name = "wawa-fpprobe", .of_match_table = wfp_of },
++};
++builtin_platform_driver(wfp_driver);

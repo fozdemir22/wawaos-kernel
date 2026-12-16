@@ -1,0 +1,432 @@
+WawaOS: fingerprint step 4, /dev/ion + /dev/s5p-smem stand-ins for Samsung
+fingerprint library (buffers shared with the secure trustlet).
+
+diff --git a/drivers/soc/samsung/Makefile b/drivers/soc/samsung/Makefile
+index 27d58e11b..ef07c47fd 100644
+--- a/drivers/soc/samsung/Makefile
++++ b/drivers/soc/samsung/Makefile
+@@ -24,3 +24,4 @@ obj-$(CONFIG_ARCH_EXYNOS)	+= wawa-fpprobe.o
+ obj-$(CONFIG_ARCH_EXYNOS) += kinibi/
+ obj-$(CONFIG_ARCH_EXYNOS) += wawa-srpmb.o
+ obj-$(CONFIG_ARCH_EXYNOS) += wawa-vfsspi.o
++obj-$(CONFIG_ARCH_EXYNOS) += wawa-ion.o
+diff --git a/drivers/soc/samsung/wawa-ion.c b/drivers/soc/samsung/wawa-ion.c
+new file mode 100755
+index 000000000..2f5f40155
+--- /dev/null
++++ b/drivers/soc/samsung/wawa-ion.c
+@@ -0,0 +1,414 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * wawa-ion: the two memory devices Samsung's fingerprint library
++ * (libbauthtzcommon.so) needs to share buffers with its secure trustlet
++ * (fingerprint step 4, 2026-12-10):
++ *
++ *   /dev/ion       the old Android ION ABI (Linux 4.4): ALLOC gives a handle,
++ *                  SHARE/MAP turn it into a dma-buf fd to mmap, FREE, IMPORT,
++ *                  SYNC. Mainline dropped ION in 5.11, so this is a minimal
++ *                  stand-in with the same ioctl numbers and structs.
++ *   /dev/s5p-smem  Samsung's secmem: GET_FD_PHYS_ADDR turns such an fd into
++ *                  its physical address, which the library hands to the
++ *                  trustlet (bAuthSetPA).
++ *
++ * Memory comes from one physically contiguous region set aside in the device
++ * tree. It is the same place stock uses for its "crypto" ION heap
++ * (0xf3400000, 24 MB), in case the secure side only accepts addresses there.
++ * Buffers are mapped write-combined (not cached), so the secure world and
++ * Linux always see the same bytes. Every call is logged for now.
++ */
++#include <linux/dma-buf.h>
++#include <linux/fs.h>
++#include <linux/genalloc.h>
++#include <linux/idr.h>
++#include <linux/io.h>
++#include <linux/miscdevice.h>
++#include <linux/mm.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_reserved_mem.h>
++#include <linux/platform_device.h>
++#include <linux/slab.h>
++#include <linux/uaccess.h>
++
++struct ion_allocation_data {
++	__u64 len;
++	__u64 align;
++	__u32 heap_id_mask;
++	__u32 flags;
++	__s32 handle;
++};
++struct ion_fd_data {
++	__s32 handle;
++	__s32 fd;
++};
++struct ion_handle_data {
++	__s32 handle;
++};
++#define ION_IOC_MAGIC		'I'
++#define ION_IOC_ALLOC		_IOWR(ION_IOC_MAGIC, 0, struct ion_allocation_data)
++#define ION_IOC_FREE		_IOWR(ION_IOC_MAGIC, 1, struct ion_handle_data)
++#define ION_IOC_MAP		_IOWR(ION_IOC_MAGIC, 2, struct ion_fd_data)
++#define ION_IOC_SHARE		_IOWR(ION_IOC_MAGIC, 4, struct ion_fd_data)
++#define ION_IOC_IMPORT		_IOWR(ION_IOC_MAGIC, 5, struct ion_fd_data)
++#define ION_IOC_SYNC		_IOWR(ION_IOC_MAGIC, 7, struct ion_fd_data)
++
++struct secfd_info {
++	__s32 fd;
++	__u64 phys;
++};
++#define SECMEM_IOC_GET_FD_PHYS_ADDR	_IOWR('S', 8, struct secfd_info)
++
++struct wion {
++	struct device *dev;
++	struct gen_pool *pool;
++	phys_addr_t base;
++	size_t size;
++	atomic_t nbuf;
++	atomic_long_t used;
++};
++static struct wion *gw;
++
++struct wion_buf {
++	phys_addr_t phys;
++	size_t len;
++	struct dma_buf *db;
++};
++
++struct wion_client {
++	struct mutex lock;
++	struct idr handles;
++};
++
++/* ---- the dma-buf: only mmap is used; nobody DMA-attaches these ---- */
++static struct sg_table *wion_map_dma_buf(struct dma_buf_attachment *a, enum dma_data_direction d)
++{
++	return ERR_PTR(-EOPNOTSUPP);
++}
++
++static void wion_unmap_dma_buf(struct dma_buf_attachment *a, struct sg_table *t, enum dma_data_direction d)
++{
++}
++
++static int wion_mmap(struct dma_buf *db, struct vm_area_struct *vma)
++{
++	struct wion_buf *b = db->priv;
++	unsigned long sz = vma->vm_end - vma->vm_start;
++	unsigned long off = vma->vm_pgoff << PAGE_SHIFT;
++
++	if (off >= b->len || sz > b->len - off)
++		return -EINVAL;
++	vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
++	return remap_pfn_range(vma, vma->vm_start, (b->phys + off) >> PAGE_SHIFT, sz, vma->vm_page_prot);
++}
++
++static void wion_release(struct dma_buf *db)
++{
++	struct wion_buf *b = db->priv;
++
++	gen_pool_free(gw->pool, b->phys, b->len);
++	atomic_dec(&gw->nbuf);
++	atomic_long_sub(b->len, &gw->used);
++	dev_info(gw->dev, "freed %zu bytes at %pa\n", b->len, &b->phys);
++	kfree(b);
++}
++
++static const struct dma_buf_ops wion_ops = {
++	.map_dma_buf = wion_map_dma_buf,
++	.unmap_dma_buf = wion_unmap_dma_buf,
++	.mmap = wion_mmap,
++	.release = wion_release,
++};
++
++static struct dma_buf *wion_alloc(size_t len, size_t align)
++{
++	DEFINE_DMA_BUF_EXPORT_INFO(info);
++	struct genpool_data_align ga;
++	struct wion_buf *b;
++	struct dma_buf *db;
++	void *va;
++
++	len = PAGE_ALIGN(len);
++	if (!len || len > gw->size)
++		return ERR_PTR(-EINVAL);
++	b = kzalloc(sizeof(*b), GFP_KERNEL);
++	if (!b)
++		return ERR_PTR(-ENOMEM);
++	ga.align = max_t(size_t, align, PAGE_SIZE);
++	if (!is_power_of_2(ga.align))
++		ga.align = PAGE_SIZE;
++	b->phys = gen_pool_alloc_algo(gw->pool, len, gen_pool_first_fit_align, &ga);
++	if (!b->phys) {
++		kfree(b);
++		return ERR_PTR(-ENOMEM);
++	}
++	b->len = len;
++	va = memremap(b->phys, len, MEMREMAP_WC);
++	if (va) {
++		memset(va, 0, len);
++		memunmap(va);
++	}
++	info.ops = &wion_ops;
++	info.size = len;
++	info.flags = O_RDWR;
++	info.priv = b;
++	db = dma_buf_export(&info);
++	if (IS_ERR(db)) {
++		gen_pool_free(gw->pool, b->phys, len);
++		kfree(b);
++		return db;
++	}
++	b->db = db;
++	atomic_inc(&gw->nbuf);
++	atomic_long_add(len, &gw->used);
++	return db;
++}
++
++/* ---- /dev/ion ---- */
++static int ion_open(struct inode *i, struct file *f)
++{
++	struct wion_client *c = kzalloc(sizeof(*c), GFP_KERNEL);
++
++	if (!c)
++		return -ENOMEM;
++	mutex_init(&c->lock);
++	idr_init(&c->handles);
++	f->private_data = c;
++	return 0;
++}
++
++static int ion_put_one(int id, void *p, void *data)
++{
++	dma_buf_put(p);
++	return 0;
++}
++
++static int ion_release(struct inode *i, struct file *f)
++{
++	struct wion_client *c = f->private_data;
++
++	idr_for_each(&c->handles, ion_put_one, NULL);
++	idr_destroy(&c->handles);
++	kfree(c);
++	return 0;
++}
++
++static long ion_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
++{
++	struct wion_client *c = f->private_data;
++	void __user *u = (void __user *)arg;
++	struct dma_buf *db;
++	long r = 0;
++
++	switch (cmd) {
++	case ION_IOC_ALLOC: {
++		struct ion_allocation_data a;
++
++		if (copy_from_user(&a, u, sizeof(a)))
++			return -EFAULT;
++		db = wion_alloc(a.len, a.align);
++		if (IS_ERR(db)) {
++			dev_err(gw->dev, "ALLOC %llu bytes (heaps 0x%x flags 0x%x) failed: %ld\n",
++				a.len, a.heap_id_mask, a.flags, PTR_ERR(db));
++			return PTR_ERR(db);
++		}
++		mutex_lock(&c->lock);
++		a.handle = idr_alloc(&c->handles, db, 1, 0, GFP_KERNEL);
++		mutex_unlock(&c->lock);
++		if (a.handle < 0) {
++			dma_buf_put(db);
++			return a.handle;
++		}
++		dev_info(gw->dev, "ALLOC %llu bytes (heaps 0x%x flags 0x%x) at %pa, handle %d\n", a.len,
++			 a.heap_id_mask, a.flags, &((struct wion_buf *)db->priv)->phys, a.handle);
++		if (copy_to_user(u, &a, sizeof(a)))
++			return -EFAULT;
++		break;
++	}
++	case ION_IOC_FREE: {
++		struct ion_handle_data h;
++
++		if (copy_from_user(&h, u, sizeof(h)))
++			return -EFAULT;
++		mutex_lock(&c->lock);
++		db = idr_remove(&c->handles, h.handle);
++		mutex_unlock(&c->lock);
++		if (!db)
++			return -EINVAL;
++		dma_buf_put(db);
++		break;
++	}
++	case ION_IOC_MAP:
++	case ION_IOC_SHARE: {
++		struct ion_fd_data d;
++
++		if (copy_from_user(&d, u, sizeof(d)))
++			return -EFAULT;
++		mutex_lock(&c->lock);
++		db = idr_find(&c->handles, d.handle);
++		if (db)
++			get_dma_buf(db);
++		mutex_unlock(&c->lock);
++		if (!db)
++			return -EINVAL;
++		d.fd = dma_buf_fd(db, O_CLOEXEC);
++		if (d.fd < 0) {
++			dma_buf_put(db);
++			return d.fd;
++		}
++		if (copy_to_user(u, &d, sizeof(d)))
++			return -EFAULT;
++		break;
++	}
++	case ION_IOC_IMPORT: {
++		struct ion_fd_data d;
++
++		if (copy_from_user(&d, u, sizeof(d)))
++			return -EFAULT;
++		db = dma_buf_get(d.fd);
++		if (IS_ERR(db))
++			return PTR_ERR(db);
++		if (db->ops != &wion_ops) {
++			dma_buf_put(db);
++			return -EINVAL;
++		}
++		mutex_lock(&c->lock);
++		d.handle = idr_alloc(&c->handles, db, 1, 0, GFP_KERNEL);
++		mutex_unlock(&c->lock);
++		if (d.handle < 0) {
++			dma_buf_put(db);
++			return d.handle;
++		}
++		if (copy_to_user(u, &d, sizeof(d)))
++			return -EFAULT;
++		break;
++	}
++	case ION_IOC_SYNC:
++		break;		/* write-combined: nothing to flush */
++	default:
++		dev_info(gw->dev, "ion: unknown ioctl 0x%x\n", cmd);
++		r = -ENOTTY;
++	}
++	return r;
++}
++
++static const struct file_operations ion_fops = {
++	.owner = THIS_MODULE,
++	.open = ion_open,
++	.release = ion_release,
++	.unlocked_ioctl = ion_ioctl,
++	.compat_ioctl = ion_ioctl,
++};
++
++static struct miscdevice ion_misc = {
++	.minor = MISC_DYNAMIC_MINOR,
++	.name = "ion",
++	.fops = &ion_fops,
++	.mode = 0666,
++};
++
++/* ---- /dev/s5p-smem ---- */
++static long smem_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
++{
++	void __user *u = (void __user *)arg;
++
++	if (cmd == SECMEM_IOC_GET_FD_PHYS_ADDR) {
++		struct secfd_info s;
++		struct dma_buf *db;
++
++		if (copy_from_user(&s, u, sizeof(s)))
++			return -EFAULT;
++		db = dma_buf_get(s.fd);
++		if (IS_ERR(db))
++			return -ENOMEM;
++		if (db->ops != &wion_ops) {
++			dma_buf_put(db);
++			return -ENOMEM;
++		}
++		s.phys = ((struct wion_buf *)db->priv)->phys;
++		dma_buf_put(db);
++		dev_info(gw->dev, "s5p-smem: fd %d is at 0x%llx\n", s.fd, s.phys);
++		if (copy_to_user(u, &s, sizeof(s)))
++			return -EFAULT;
++		return 0;
++	}
++	dev_info(gw->dev, "s5p-smem: unknown ioctl 0x%x\n", cmd);
++	return -ENOTTY;
++}
++
++static const struct file_operations smem_fops = {
++	.owner = THIS_MODULE,
++	.unlocked_ioctl = smem_ioctl,
++	.compat_ioctl = smem_ioctl,
++};
++
++static struct miscdevice smem_misc = {
++	.minor = MISC_DYNAMIC_MINOR,
++	.name = "s5p-smem",
++	.fops = &smem_fops,
++	.mode = 0666,
++};
++
++static ssize_t stats_show(struct device *d, struct device_attribute *a, char *b)
++{
++	return sysfs_emit(b, "buffers %d bytes %ld of %zu\n", atomic_read(&gw->nbuf),
++			  atomic_long_read(&gw->used), gw->size);
++}
++static DEVICE_ATTR_RO(stats);
++
++static int wion_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct reserved_mem *rm;
++	struct device_node *np;
++	struct wion *w;
++	int r;
++
++	np = of_parse_phandle(dev->of_node, "memory-region", 0);
++	if (!np)
++		return dev_err_probe(dev, -ENODEV, "no memory-region\n");
++	rm = of_reserved_mem_lookup(np);
++	of_node_put(np);
++	if (!rm)
++		return dev_err_probe(dev, -ENODEV, "memory-region not reserved\n");
++	w = devm_kzalloc(dev, sizeof(*w), GFP_KERNEL);
++	if (!w)
++		return -ENOMEM;
++	w->dev = dev;
++	w->base = rm->base;
++	w->size = rm->size;
++	w->pool = devm_gen_pool_create(dev, PAGE_SHIFT, -1, "wawa-ion");
++	if (IS_ERR(w->pool))
++		return PTR_ERR(w->pool);
++	r = gen_pool_add(w->pool, w->base, w->size, -1);
++	if (r)
++		return r;
++	gw = w;
++	r = misc_register(&ion_misc);
++	if (r)
++		return r;
++	r = misc_register(&smem_misc);
++	if (r) {
++		misc_deregister(&ion_misc);
++		return r;
++	}
++	device_create_file(dev, &dev_attr_stats);
++	dev_info(dev, "/dev/ion and /dev/s5p-smem ready: %zu MB at %pa\n", w->size >> 20, &w->base);
++	return 0;
++}
++
++static const struct of_device_id wion_of[] = {
++	{ .compatible = "wawaos,ion" },
++	{ }
++};
++
++static struct platform_driver wion_driver = {
++	.probe = wion_probe,
++	.driver = {
++		.name = "wawa-ion",
++		.of_match_table = wion_of,
++		.suppress_bind_attrs = true,
++	},
++};
++builtin_platform_driver(wion_driver);

@@ -80,12 +80,31 @@
 	status = "okay";
 };
 
+/* USI10 runs both of its I2C ports (2026-12-10): port 0 = hsi2c_25 (camera
+ * PMIC, as before), port 1 = hsi2c_26 (0x10910000) with the heart rate /
+ * SpO2 sensor at 0x57 (Samsung dreamlte DT: hrmsensor@57, irq gpe6-6). */
 &usi10 {
-	samsung,mode = <USI_MODE_I2C>;
+	samsung,mode = <USI_MODE_I2C0_1>;
 	status = "okay";
 };
 
 &hsi2c_25 {
+	status = "okay";
+};
+
+&hsi2c_26 {
+	status = "okay";
+};
+
+/* S2DOS03 at 0x60 on hsi2c@10870000 (USI05 port 1): LDO2 = HRM_1.8V_AP,
+ * LDO4 = HRM_3.3V_AP (Samsung dreamlte_eur_open_05..10). Its other rails
+ * feed the display; wawa-ui only ever touches LDO2/LDO4 (Heart rate page). */
+&usi5 {
+	samsung,mode = <USI_MODE_I2C1>;
+	status = "okay";
+};
+
+&hsi2c_16 {
 	status = "okay";
 };
 
@@ -529,5 +548,124 @@
 	tee@e0000000 {
 		reg = <0 0xe0000000 0x1900000>;
 		no-map;
+	};
+
+	/* fingerprint step 4: buffers shared with the secure fingerprint
+	 * trustlet (/dev/ion stand-in, patch 0021). Same place and size as
+	 * stock's "crypto" ION heap. */
+	wawa_ion_mem: crypto@f3400000 {
+		reg = <0 0xf3400000 0x1800000>;
+		no-map;
+	};
+};
+
+/*
+ * Fingerprint SPI reachability test (2026-12-10, approved by the device
+ * owner, crash accepted). Samsung: Synaptics VFS8xxx on spi_2 = USI00 at
+ * 0x10440000, "secure-mode". Driver kernel/patches/0016 (wawa-fpprobe):
+ * maps the block but only READS it when Developer options > Fingerprint
+ * SPI test writes "1" to its probe attribute. Never writes to the SPI.
+ */
+&soc {
+	fp-spi-probe@10440000 {
+		compatible = "wawaos,fp-spi-probe";
+		reg = <0x10440000 0x100>;
+		clocks = <&cmu_peric0 CLK_GOUT_PERIC0_USI00_I_PCLK>,
+			 <&cmu_peric0 CLK_GOUT_PERIC0_USI00_I_SCLK_USI>;
+		clock-names = "pclk", "ipclk";
+		samsung,sysreg = <&syscon_peric0 0x1000>;
+	};
+};
+
+/*
+ * Samsung's secure OS (Trustonic Kinibi 400) for fingerprint, step 2
+ * (2026-12-10, owner's go). Same node as Samsung's exynos8895.dtsi "tee":
+ * the secure world raises its notification interrupt on SPI 233. Driver:
+ * kernel/kinibi (from LineageOS gud-exynos8895_kinibi400). The secure OS
+ * is only started when the TEE daemon opens /dev/mobicore.
+ */
+/ {
+	tee {
+		compatible = "samsung,exynos-tee";
+		interrupts = <GIC_SPI 233 IRQ_TYPE_EDGE_RISING>;	/* driver requests it rising-edge */
+	};
+};
+
+/*
+ * Secure RPMB bridge for the secure OS (fingerprint step 2b, 2026-12-10).
+ * Same node as Samsung's exynos8895.dtsi "ufs-srpmb" (<0 69 0>): the secure
+ * world raises SPI 69 when it needs the UFS RPMB. Driver: wawa-srpmb
+ * (patch 0019), RPMB reads only unless the owner allows writes.
+ */
+/ {
+	ufs-srpmb {
+		compatible = "samsung,ufs-srpmb";
+		interrupts = <GIC_SPI 69 IRQ_TYPE_EDGE_RISING>;
+	};
+};
+
+/*
+ * Fingerprint sensor, Synaptics "NAMSAN" (fingerprint step 3, 2026-12-10).
+ * From Samsung's exynos8895-dreamlte_fingerprint-sensor_10.dtsi (spi_2 /
+ * vfsspi-spi@0): finger detect (DRDY) gpa1-3 pulled down, LDO enable
+ * gpj1-6, SPI bus gpd1-0..3 (spi2_bus). The SPI itself is run by the secure
+ * OS, so this is not an SPI device: driver wawa-vfsspi (patch 0020) only
+ * powers the sensor, switches USI00's clocks and signals finger touches.
+ * USI00 runs from the 26 MHz crystal (stock asks 2 x 13 MHz = 26 MHz).
+ * The rev 09 board also had a reset pin (gpe7-6); rev 10+ has none.
+ */
+&pinctrl_alive {
+	btp_irq: btp-irq-pins {
+		samsung,pins = "gpa1-3";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_EINT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
+		samsung,pin-drv = <EXYNOS7_PIN_DRV_LV4>;
+	};
+};
+
+&pinctrl_fsys1 {
+	btp_ldo: btp-ldo-pins {
+		samsung,pins = "gpj1-6";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_OUTPUT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
+		samsung,pin-drv = <EXYNOS7_PIN_DRV_LV1>;
+	};
+};
+
+/ {
+	fingerprint {
+		compatible = "wawaos,vfsspi";
+		/* "active" = the same pins: the driver switches between the two at
+		 * every power on so the SPI pins really get written (1718 found
+		 * gpd1-0..3 as inputs while the secure OS ran) */
+		pinctrl-names = "default", "active";
+		pinctrl-0 = <&btp_irq &btp_ldo &spi2_bus>;
+		pinctrl-1 = <&btp_irq &btp_ldo &spi2_bus>;
+		drdy-gpios = <&gpa1 3 GPIO_ACTIVE_HIGH>;
+		ldo-gpios = <&gpj1 6 GPIO_ACTIVE_HIGH>;
+		/* sensor sleep pin on rev04/05 boards (stock "vfsspi-sleepPin");
+		 * an unused input on rev06, so driving it is harmless there.
+		 * Which board this phone is, is unknown (build 1433: the sensor
+		 * did not answer the secure OS's SPI). */
+		sleep-gpios = <&gpe7 6 GPIO_ACTIVE_HIGH>;
+		clocks = <&cmu_peric0 CLK_GOUT_PERIC0_USI00_I_PCLK>,
+			 <&cmu_peric0 CLK_GOUT_PERIC0_USI00_I_SCLK_USI>;
+		clock-names = "pclk", "sclk";
+		assigned-clocks = <&cmu_top CLK_MOUT_CMU_PERIC0_USI00>,
+				  <&cmu_top CLK_DOUT_CMU_PERIC0_USI00>,
+				  <&cmu_peric0 CLK_MOUT_PERIC0_USI00_USER>;
+		assigned-clock-parents = <&oscclk>, <0>,
+					 <&cmu_top CLK_DOUT_CMU_PERIC0_USI00>;
+		assigned-clock-rates = <0>, <26000000>, <0>;
+		wawaos,chipid = "NAMSAN";
+		wawaos,wog = <1>;
+		wawaos,orient = <0>;
+	};
+};
+
+/ {
+	wawa-ion {
+		compatible = "wawaos,ion";
+		memory-region = <&wawa_ion_mem>;
 	};
 };

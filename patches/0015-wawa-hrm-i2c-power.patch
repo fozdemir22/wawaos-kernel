@@ -1,0 +1,103 @@
+diff --git a/drivers/firmware/samsung/exynos-acpm.c b/drivers/firmware/samsung/exynos-acpm.c
+index cbcf5f4..de969e0 100644
+--- a/drivers/firmware/samsung/exynos-acpm.c
++++ b/drivers/firmware/samsung/exynos-acpm.c
+@@ -734,6 +734,7 @@ static ssize_t wawa_pmic_show(struct device *dev, struct device_attribute *attr,
+ 		{ WAWA_S2MPS17_PMIC, 0x5E, "L33CTRL (codec 1.2V)" },
+ 		{ WAWA_S2MPS17_PMIC, 0x5F, "L34CTRL (touch)" },
+ 		{ WAWA_S2MPS17_PMIC, 0x60, "L35CTRL (touch)" },
++		{ WAWA_S2MPS17_PMIC, 0x64, "L39CTRL (NFC/HRM I2C 1.8V)" },
+ 	};
+ 	int n = 0;
+ 
+@@ -830,6 +831,80 @@ static ssize_t wawa_audio_clk_store(struct device *dev, struct device_attribute
+ }
+ static DEVICE_ATTR_WO(wawa_audio_clk);
+ 
++/*
++ * Heart rate sensor (2026-12-10). Samsung's hrmsensor driver switches on
++ * VDD_NFC_1P8 = S2MPS17 LDO39 (L39CTRL 0x64) for the sensor's I2C lines
++ * before the sensor's own supplies. The device owner approved exactly this
++ * write on 2026-12-10: bits 7:6 = 11, only when the LDO is off and its
++ * voltage bits select 1.8 V (0x2C = 0.7 V + 44 * 25 mV). "1" = switch it on
++ * if it is off; "0" = switch it off again, only if this attribute switched it
++ * on. Reading gives the register.
++ */
++#define WAWA_L39CTRL		0x64
++#define WAWA_L39_VSEL_1V8	0x2C
++static bool wawa_l39_ours;
++static ssize_t wawa_hrm_i2c_power_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct acpm_info *acpm = dev_get_drvdata(dev);
++	u8 v = 0;
++	int ret;
++
++	if (!acpm)
++		return -ENODEV;
++	ret = acpm_pmic_read_reg(&acpm->handle, WAWA_ACPM_PMIC_CHAN, WAWA_S2MPS17_PMIC,
++				 WAWA_L39CTRL, 0, &v);
++	return sysfs_emit(buf, "L39CTRL 0x%02x ret %d ours %d\n", v, ret, wawa_l39_ours);
++}
++static ssize_t wawa_hrm_i2c_power_store(struct device *dev, struct device_attribute *attr,
++					const char *buf, size_t count)
++{
++	struct acpm_info *acpm = dev_get_drvdata(dev);
++	u8 before = 0, after = 0;
++	int ret;
++
++	if (!acpm)
++		return -ENODEV;
++	if (count < 1 || (buf[0] != '0' && buf[0] != '1'))
++		return -EINVAL;
++	ret = acpm_pmic_read_reg(&acpm->handle, WAWA_ACPM_PMIC_CHAN, WAWA_S2MPS17_PMIC,
++				 WAWA_L39CTRL, 0, &before);
++	if (ret) {
++		dev_err(dev, "wawa hrm i2c power: read L39CTRL failed %d, not writing\n", ret);
++		return ret;
++	}
++	if (buf[0] == '1') {
++		if ((before & WAWA_LDO_EN_MASK) == WAWA_LDO_EN_MASK) {
++			dev_info(dev, "wawa hrm i2c power: L39CTRL 0x%02x already on\n", before);
++			return count;
++		}
++		if ((before & 0x3F) != WAWA_L39_VSEL_1V8 || (before & WAWA_LDO_EN_MASK)) {
++			dev_err(dev, "wawa hrm i2c power: L39CTRL=0x%02x is not off at 1.8 V, not writing\n", before);
++			return -EIO;
++		}
++		ret = acpm_pmic_update_reg(&acpm->handle, WAWA_ACPM_PMIC_CHAN, WAWA_S2MPS17_PMIC,
++					   WAWA_L39CTRL, 0, WAWA_LDO_EN_MASK, WAWA_LDO_EN_MASK);
++		if (ret) {
++			dev_err(dev, "wawa hrm i2c power: update failed %d\n", ret);
++			return ret;
++		}
++		wawa_l39_ours = true;
++		usleep_range(1000, 1200);
++	} else {
++		if (!wawa_l39_ours)
++			return count;
++		ret = acpm_pmic_update_reg(&acpm->handle, WAWA_ACPM_PMIC_CHAN, WAWA_S2MPS17_PMIC,
++					   WAWA_L39CTRL, 0, 0, WAWA_LDO_EN_MASK);
++		if (ret)
++			return ret;
++		wawa_l39_ours = false;
++	}
++	acpm_pmic_read_reg(&acpm->handle, WAWA_ACPM_PMIC_CHAN, WAWA_S2MPS17_PMIC,
++			   WAWA_L39CTRL, 0, &after);
++	dev_info(dev, "wawa hrm i2c power: L39CTRL 0x%02x -> 0x%02x\n", before, after);
++	return count;
++}
++static DEVICE_ATTR_RW(wawa_hrm_i2c_power);
++
+ static int acpm_probe(struct platform_device *pdev)
+ {
+ 	const struct acpm_match_data *match_data;
+@@ -884,6 +959,9 @@ static int acpm_probe(struct platform_device *pdev)
+ 		ret = device_create_file(dev, &dev_attr_wawa_audio_clk);
+ 		if (ret)
+ 			dev_warn(dev, "wawa_audio_clk attribute: %d\n", ret);
++		ret = device_create_file(dev, &dev_attr_wawa_hrm_i2c_power);
++		if (ret)
++			dev_warn(dev, "wawa_hrm_i2c_power attribute: %d\n", ret);
+ 		return devm_of_platform_populate(dev);
+ 	}
+ 
