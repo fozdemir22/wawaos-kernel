@@ -3669,7 +3669,7 @@ new file mode 100755
 index 000000000..897b06ade
 --- /dev/null
 +++ b/drivers/soc/samsung/kinibi/fastcall.c
-@@ -0,0 +1,805 @@
+@@ -0,0 +1,839 @@
 +/*
 + * Copyright (c) 2013-2018 TRUSTONIC LIMITED
 + * All Rights Reserved.
@@ -4126,7 +4126,8 @@ index 000000000..897b06ade
 +		//nq_set_cpus_allowed(fastcall_thread, new_msk);
 +		set_cpus_allowed_ptr(fastcall_thread, &new_msk);
 +#else
-+		mc_exec_core_switch(mc_fc_generic);
++		/* WawaOS: run the swap on the current core, see wawa_tee_switch_core */
++		_smc(mc_fc_generic);
 +#endif
 +	} else {
 +		/* ExySp: for sos performance */
@@ -4151,6 +4152,39 @@ index 000000000..897b06ade
 +	}
 +
 +	mc_clock_disable();
++}
++
++/* WawaOS (2026-12-16): Samsung's kernel moves the secure OS off the boot
++ * core before starting it (main.c: mc_switch_core(NONBOOT_LITTLE_CORE)) and
++ * then issues every SMC from that core. This is the same thing without the
++ * fastcall worker thread: SMCs go through schedule_work_on(wawa_active_cpu).
++ * Samsung passes CPU_IDS[1] = MPIDR 0x101 (second Cortex-A53). Mainline
++ * numbers CPUs differently (logical 1-4 are the big cores here), so we look
++ * the core up by MPIDR instead of using a logical number. */
++static int wawa_active_cpu;
++
++static bool mc_fastcall(void *data);
++int wawa_tee_switch_core(u64 mpidr)
++{
++	union mc_fc_generic fc;
++	int cpu, from = wawa_active_cpu;
++
++	for_each_online_cpu(cpu)
++		if (cpu_logical_map(cpu) == mpidr)
++			break;
++	if (cpu >= nr_cpu_ids) {
++		mc_dev_info("CoreSwap: no online cpu with mpidr %llx", mpidr);
++		return -ENODEV;
++	}
++	memset(&fc, 0, sizeof(fc));
++	fc.as_in.cmd = MC_FC_SWAP_CPU;
++	fc.as_in.param[0] = (u32)mpidr;
++	mc_fastcall(&fc);
++	if (fc.as_out.ret == 0)
++		wawa_active_cpu = cpu;
++	mc_dev_info("CoreSwap cpu %d -> cpu %d (mpidr %llx): resp %x ret %u, secure OS now on cpu %d",
++		    from, cpu, mpidr, fc.as_out.resp, fc.as_out.ret, wawa_active_cpu);
++	return fc.as_out.ret ? -EIO : 0;
 +}
 +
 +static bool mc_fastcall(void *data)
@@ -4180,7 +4214,7 @@ index 000000000..897b06ade
 +	};
 +	INIT_WORK_ONSTACK(&fc_work.work, fastcall_work_func);
 +
-+	if (!schedule_work_on(0, &fc_work.work))
++	if (!schedule_work_on(wawa_active_cpu, &fc_work.work))
 +		return false;
 +
 +	flush_work(&fc_work.work);
@@ -5691,7 +5725,7 @@ new file mode 100755
 index 000000000..0aca329b6
 --- /dev/null
 +++ b/drivers/soc/samsung/kinibi/main.c
-@@ -0,0 +1,801 @@
+@@ -0,0 +1,807 @@
 +/*
 + * Copyright (c) 2013-2016 TRUSTONIC LIMITED
 + * All Rights Reserved.
@@ -6021,6 +6055,12 @@ index 000000000..0aca329b6
 +	mutex_lock(&main_ctx.start_mutex);
 +	if (main_ctx.start_ret != TEE_START_NOT_TRIGGERED)
 +		goto got_ret;
++
++	/* WawaOS: like Samsung, move the secure OS to the second A53 first */
++	{
++		extern int wawa_tee_switch_core(u64 mpidr);
++		wawa_tee_switch_core(0x101);
++	}
 +
 +	ret = mc_logging_start();
 +	if (ret) {

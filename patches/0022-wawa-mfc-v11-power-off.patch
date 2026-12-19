@@ -1,0 +1,241 @@
+WawaOS: Exynos 8895 MFC v11, let pd-mfc power off after videos.
+
+Battery bug (beta 4, 2026-12-17): after the first video pd-mfc stays on
+until a restart (PMU STATUS 0x9000f). Our logs: CMU_MFC CONTROLLER_OPTION
+(0x13C00800) reads 0x00000000 after wawa-mfc powers the domain on, and
+the MFC gates are forced on (automatic clock gating off). Samsung's pmucal
+mfc_save restores MFC_CMU_CONTROLLER_OPTION bits 29 (ENABLE_POWER_MANAGEMENT)
+and 28 (ENABLE_AUTOMATIC_CLKGATING) after every power-on, and its clock
+driver gives the gates back (ra_set_gate(clk, 0)) before the domain goes off.
+
+ - wawa-mfc: after every power-on set CONTROLLER_OPTION bits 28-29; before
+   power-off give the gates back. At the first power-on of a boot (before
+   any firmware) a self-test powers the domain off and on again; only if it
+   really reached off is a full shutdown allowed later.
+ - s5p-mfc: if the self-test passed, the last close does Samsung's full
+   shutdown (deinit_hw: wait for the bus, MFC_OFF; power off) and the next
+   open loads the firmware again. If the domain still stays on, video is
+   refused until a restart (restarting the firmware in that state faulted
+   before), instead of risking a crash. Otherwise the keep-alive (0014)
+   stays as it was.
+
+--- a/drivers/soc/samsung/wawa-mfc.c
++++ b/drivers/soc/samsung/wawa-mfc.c
+@@ -82,9 +82,19 @@
+ 	struct clk *bus;
+ 	struct generic_pm_domain pd;
+ 	struct mutex lock;
+-	int powered, ons, fails;
++	int powered, ons, fails, tested;
+ };
+ 
++/* WawaOS 2026-12-17 (patch 0022): for s5p-mfc. 1 = the self-test at the first
++ * power-on saw pd-mfc really power off, so a full shutdown at the last close
++ * is safe to try. wawa_mfc_pd_is_off(): the domain is off right now. */
++static struct wmfc *wmfc_dev;
++static int wmfc_can_off;
++int wawa_mfc_pd_can_off(void) { return wmfc_can_off; }
++EXPORT_SYMBOL_GPL(wawa_mfc_pd_can_off);
++int wawa_mfc_pd_is_off(void) { return wmfc_dev && !(readl(wmfc_dev->pmu + PD_STATUS) & 0xf); }
++EXPORT_SYMBOL_GPL(wawa_mfc_pd_is_off);
++
+ static void wmfc_gate(struct wmfc *m, void __iomem *base, u16 off, const char *name)
+ {
+ 	u32 g = readl(base + off), n = g;
+@@ -107,31 +117,20 @@
+ 			 m->bus ? clk_get_rate(m->bus) : 0);
+ }
+ 
+-static int wmfc_on(struct generic_pm_domain *pd)
+-{
+-	struct wmfc *m = container_of(pd, struct wmfc, pd);
+-	u32 st = 0, v;
+-	int ret, i;
+-
+-	mutex_lock(&m->lock);
+-	if (m->bus) {
+-		ret = clk_prepare_enable(m->bus);
+-		if (ret)
+-			dev_err(m->dev, "MFC_BUS clock enable failed: %d\n", ret);
+-	}
+-	dev_info(m->dev, "pd-mfc on: CONFIGURATION 0x%08x STATUS 0x%08x\n",
+-		 readl(m->pmu + PD_CONFIG), readl(m->pmu + PD_STATUS));
+-	writel((readl(m->pmu + PD_CONFIG) & ~0xf) | 0xf, m->pmu + PD_CONFIG);
+-	ret = readl_poll_timeout(m->pmu + PD_STATUS, st, (st & 0xf) == 0xf, 10, 20000);
+-	if (ret) {
+-		dev_err(m->dev, "pd-mfc did not power on (STATUS 0x%08x)\n", st);
+-		m->fails++;
+-		if (m->bus)
+-			clk_disable_unprepare(m->bus);
+-		mutex_unlock(&m->lock);
+-		return ret;
++/* after every power-on: Samsung's pmucal mfc_save restore of
++ * MFC_CMU_CONTROLLER_OPTION (bits 29 ENABLE_POWER_MANAGEMENT + 28
++ * ENABLE_AUTOMATIC_CLKGATING), then mux, divider and gates as before */
++static void wmfc_setup(struct wmfc *m)
++{
++	u32 v;
++	int i;
++
++	v = readl(m->cmu + CMU_MFC_OPTION);
++	if ((v & 0x30000000) != 0x30000000) {
++		writel(v | 0x30000000, m->cmu + CMU_MFC_OPTION);
++		dev_info(m->dev, "CMU_MFC: CONTROLLER_OPTION 0x%08x -> 0x%08x (Samsung restore value, power management on)\n",
++			 v, readl(m->cmu + CMU_MFC_OPTION));
+ 	}
+-	dev_info(m->dev, "pd-mfc powered on (STATUS 0x%08x)\n", st);
+ 	dev_info(m->dev, "CMU_MFC: BUS_USER 0x%08x, CONTROLLER_OPTION 0x%08x, DIV_BUSP 0x%08x\n",
+ 		 readl(m->cmu + CMU_MFC_BUS_USER), readl(m->cmu + CMU_MFC_OPTION), readl(m->cmu + CMU_MFC_DIV_BUSP));
+ 	v = readl(m->cmu + CMU_MFC_BUS_USER);
+@@ -156,6 +155,72 @@
+ 			dev_info(m->dev, "SYSMMU_MFC%d: CTRL 0x%08x CFG 0x%08x STATUS 0x%08x VERSION 0x%08x (left alone: bypass)\n",
+ 				 i, readl(m->mmu[i] + 0x0), readl(m->mmu[i] + 0x4), readl(m->mmu[i] + 0x8),
+ 				 readl(m->mmu[i] + 0x34));
++}
++
++/* before power-off: Samsung's ra_set_gate(clk, 0) for every gate we forced
++ * on (MANUAL gates: CG_VAL = 0; others: automatic clock gating back on) */
++static void wmfc_ungate1(struct wmfc *m, void __iomem *base, u16 off)
++{
++	u32 g = readl(base + off), n;
++
++	n = (g & BIT(20)) ? (g & ~BIT(21)) : (g | BIT(28));
++	if (n != g)
++		writel(n, base + off);
++}
++static void wmfc_ungate(struct wmfc *m)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(mfc_gates); i++)
++		wmfc_ungate1(m, m->cmu, mfc_gates[i].off);
++	if (m->busc)
++		for (i = 0; i < ARRAY_SIZE(busc_gates); i++)
++			wmfc_ungate1(m, m->busc, busc_gates[i].off);
++	dev_info(m->dev, "gates given back to the hardware (automatic clock gating)\n");
++}
++
++static int wmfc_on(struct generic_pm_domain *pd)
++{
++	struct wmfc *m = container_of(pd, struct wmfc, pd);
++	u32 st = 0;
++	int ret;
++
++	mutex_lock(&m->lock);
++	if (m->bus) {
++		ret = clk_prepare_enable(m->bus);
++		if (ret)
++			dev_err(m->dev, "MFC_BUS clock enable failed: %d\n", ret);
++	}
++	dev_info(m->dev, "pd-mfc on: CONFIGURATION 0x%08x STATUS 0x%08x\n",
++		 readl(m->pmu + PD_CONFIG), readl(m->pmu + PD_STATUS));
++	writel((readl(m->pmu + PD_CONFIG) & ~0xf) | 0xf, m->pmu + PD_CONFIG);
++	ret = readl_poll_timeout(m->pmu + PD_STATUS, st, (st & 0xf) == 0xf, 10, 20000);
++	if (ret) {
++		dev_err(m->dev, "pd-mfc did not power on (STATUS 0x%08x)\n", st);
++		m->fails++;
++		if (m->bus)
++			clk_disable_unprepare(m->bus);
++		mutex_unlock(&m->lock);
++		return ret;
++	}
++	dev_info(m->dev, "pd-mfc powered on (STATUS 0x%08x)\n", st);
++	wmfc_setup(m);
++	if (!m->tested) {
++		/* self-test, first power-on of this boot (no firmware yet): give
++		 * the clocks back to the hardware like Samsung's clock disable,
++		 * then see whether the domain now really powers off */
++		m->tested = 1;
++		wmfc_ungate(m);
++		writel(readl(m->pmu + PD_CONFIG) & ~0xf, m->pmu + PD_CONFIG);
++		ret = readl_poll_timeout(m->pmu + PD_STATUS, st, !(st & 0xf), 10, 20000);
++		wmfc_can_off = !ret;
++		dev_info(m->dev, "self-test: pd-mfc power off %s (STATUS 0x%08x): %s\n", ret ? "TIMED OUT" : "ok", st,
++			 ret ? "keeping the firmware running after videos (as before)" : "full shutdown after videos");
++		writel((readl(m->pmu + PD_CONFIG) & ~0xf) | 0xf, m->pmu + PD_CONFIG);
++		ret = readl_poll_timeout(m->pmu + PD_STATUS, st, (st & 0xf) == 0xf, 10, 20000);
++		dev_info(m->dev, "self-test: pd-mfc on again %s (STATUS 0x%08x)\n", ret ? "TIMED OUT" : "ok", st);
++		wmfc_setup(m);
++	}
+ 	wmfc_log_top(m, "power on");
+ 	m->powered = 1;
+ 	m->ons++;
+@@ -170,6 +235,7 @@
+ 	int ret;
+ 
+ 	mutex_lock(&m->lock);
++	wmfc_ungate(m);
+ 	writel(readl(m->pmu + PD_CONFIG) & ~0xf, m->pmu + PD_CONFIG);
+ 	ret = readl_poll_timeout(m->pmu + PD_STATUS, st, !(st & 0xf), 10, 20000);
+ 	dev_info(m->dev, "pd-mfc power off %s (STATUS 0x%08x)\n", ret ? "TIMED OUT" : "ok", st);
+@@ -180,6 +246,7 @@
+ 		writel((readl(m->pmu + PD_CONFIG) & ~0xf) | 0xf, m->pmu + PD_CONFIG);
+ 		readl_poll_timeout(m->pmu + PD_STATUS, st, (st & 0xf) == 0xf, 10, 20000);
+ 		dev_info(m->dev, "pd-mfc kept on (STATUS 0x%08x)\n", st);
++		wmfc_setup(m);
+ 		m->fails++;
+ 		mutex_unlock(&m->lock);
+ 		return -EBUSY;
+@@ -222,6 +289,7 @@
+ 	m->dev = dev;
+ 	mutex_init(&m->lock);
+ 	platform_set_drvdata(pdev, m);
++	wmfc_dev = m;
+ 	m->pmu = wmfc_map(pdev, "pmu");
+ 	m->cmu = wmfc_map(pdev, "cmu");
+ 	m->busc = wmfc_map(pdev, "busc");
+--- a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc.c
++++ b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc.c
+@@ -803,6 +803,17 @@
+ }
+ 
+ /* Open an MFC node */
++/* WawaOS 2026-12-17 (patch 0022): wawa-mfc's self-test tells whether pd-mfc
++ * can really power off now (CONTROLLER_OPTION power management on, gates
++ * given back). If so, the last close does Samsung's full shutdown
++ * (deinit_hw = wait for the bus, MFC_OFF; then power off) and the next open
++ * loads the firmware again like the first one. If the domain still stays on
++ * after that, restarting the firmware is known to fault on this phone, so
++ * video is refused until a restart instead of risking a crash. */
++int wawa_mfc_pd_can_off(void);
++int wawa_mfc_pd_is_off(void);
++static bool v11_dead;
++
+ static int s5p_mfc_open(struct file *file)
+ {
+ 	struct video_device *vdev = video_devdata(file);
+@@ -880,6 +891,11 @@
+ 		dev->watchdog_timer.expires = jiffies +
+ 					msecs_to_jiffies(MFC_WATCHDOG_INTERVAL);
+ 		add_timer(&dev->watchdog_timer);
++		if (v11_dead) {
++			mfc_err("v11: video chip did not power off last time; video needs a restart\n");
++			ret = -EIO;
++			goto err_pwr_enable;
++		}
+ 		if (dev->v11_alive) {
+ 			/* WawaOS: see s5p_mfc_release; the firmware from the
+ 			 * first open is still running and takes new instances. */
+@@ -1029,7 +1045,21 @@
+ 		dev->num_inst--;
+ 		if (dev->num_inst == 0) {
+ 			mfc_debug(2, "Last instance\n");
+-			if (dev->v11_alive) {
++			if (dev->v11_alive && wawa_mfc_pd_can_off()) {
++				dev_info(&dev->plat_dev->dev, "v11: last close: full shutdown (Samsung order)\n");
++				s5p_mfc_deinit_hw(dev);
++				timer_delete_sync(&dev->watchdog_timer);
++				s5p_mfc_clock_off(dev);
++				if (s5p_mfc_power_off(dev) < 0)
++					mfc_err("Power off failed\n");
++				dev->v11_alive = false;
++				if (wawa_mfc_pd_is_off()) {
++					dev_info(&dev->plat_dev->dev, "v11: pd-mfc is off; the next video loads the firmware again\n");
++				} else {
++					v11_dead = true;
++					mfc_err("v11: pd-mfc stayed on after the shutdown; video disabled until a restart\n");
++				}
++			} else if (dev->v11_alive) {
+ 				/* WawaOS: on the Exynos 8895 pd-mfc never powers off
+ 				 * after the firmware ran (PMU STATUS stays 0x9000f), and
+ 				 * every way of restarting the firmware in that half-off

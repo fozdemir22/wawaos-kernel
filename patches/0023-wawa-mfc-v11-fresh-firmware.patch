@@ -1,0 +1,74 @@
+WawaOS: Exynos 8895 MFC v11, fresh firmware copy on every restart.
+
+With 0022 pd-mfc powers off after videos, but the next open's SYS_INIT
+failed (error 0x1e, MFC_STATE 0xdeadc0de, phone log 2026-12-17 20:14).
+Samsung's 8895 driver copies the firmware into its buffer on every first
+open (s5p_mfc_load_firmware); mainline does that only for v12, for the same
+reason (the firmware runs out of the buffer and changes it). Do it for v11
+too. If a restart still fails, power cycle and try once more; if that fails,
+video is refused until a phone restart (no crash).
+
+--- a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc.c
++++ b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc.c
+@@ -812,7 +812,7 @@
+  * video is refused until a restart instead of risking a crash. */
+ int wawa_mfc_pd_can_off(void);
+ int wawa_mfc_pd_is_off(void);
+-static bool v11_dead;
++static bool v11_dead, v11_restarted;
+ 
+ static int s5p_mfc_open(struct file *file)
+ {
+@@ -915,8 +915,28 @@
+ 		/* Init the FW */
+ 		ret = s5p_mfc_init_hw(dev);
+ 		s5p_mfc_clock_off(dev);
++		if (ret && IS_MFCV11(dev) && v11_restarted) {
++			/* after a full shutdown: one more clean try (power cycle,
++			 * fresh firmware); if that fails too, stop powering off */
++			mfc_err("v11: restart failed, power cycling and trying once more\n");
++			s5p_mfc_power_off(dev);
++			ret = s5p_mfc_power_on(dev);
++			if (ret < 0)
++				goto err_pwr_enable;
++			s5p_mfc_clock_on(dev);
++			ret = s5p_mfc_load_firmware(dev);
++			if (!ret)
++				ret = s5p_mfc_init_hw(dev);
++			s5p_mfc_clock_off(dev);
++			if (ret) {
++				v11_dead = true;
++				mfc_err("v11: restart failed twice; video needs a phone restart\n");
++			}
++		}
+ 		if (ret)
+ 			goto err_init_hw;
++		if (IS_MFCV11(dev) && v11_restarted)
++			dev_info(&dev->plat_dev->dev, "v11: restarted after a full power-off, firmware ok\n");
+ 		if (IS_MFCV11(dev))
+ 			dev->v11_alive = true;
+ 		}
+@@ -1053,6 +1073,7 @@
+ 				if (s5p_mfc_power_off(dev) < 0)
+ 					mfc_err("Power off failed\n");
+ 				dev->v11_alive = false;
++				v11_restarted = true;
+ 				if (wawa_mfc_pd_is_off()) {
+ 					dev_info(&dev->plat_dev->dev, "v11: pd-mfc is off; the next video loads the firmware again\n");
+ 				} else {
+--- a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_ctrl.c
++++ b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_ctrl.c
+@@ -56,7 +56,12 @@
+ 	 * the hardware. This causes failed response for SYS_INIT command when
+ 	 * MFC runs for second time. So, load the MFC v12 firmware for each run.
+ 	 */
+-	if (!IS_MFCV12(dev))
++	/* WawaOS 2026-12-17 (patch 0023): v11 too. The firmware runs out of
++	 * this buffer and changes it, so after a full power-off it must start
++	 * from a fresh copy; Samsung's 8895 driver (s5p_mfc_load_firmware,
++	 * called on every first open) copies it every time. Without this the
++	 * second SYS_INIT failed with error 0x1e. */
++	if (!IS_MFCV12(dev) && !IS_MFCV11(dev))
+ 		if (dev->fw_get_done)
+ 			return 0;
+ 

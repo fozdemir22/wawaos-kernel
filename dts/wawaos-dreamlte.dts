@@ -80,6 +80,18 @@
 	status = "okay";
 };
 
+/* USB-C controller S2MM005 at 0x33 on hsi2c@10950000 (USI12 port 1,
+ * Samsung dreamlte ccic-s2mm005_01.dtsi). Bus only, no driver: wawa-ui reads
+ * its state (read-only) to debug "USB not seen after a restart". */
+&usi12 {
+	samsung,mode = <USI_MODE_I2C1>;
+	status = "okay";
+};
+
+&hsi2c_30 {
+	status = "okay";
+};
+
 /* USI10 runs both of its I2C ports (2026-12-10): port 0 = hsi2c_25 (camera
  * PMIC, as before), port 1 = hsi2c_26 (0x10910000) with the heart rate /
  * SpO2 sensor at 0x57 (Samsung dreamlte DT: hrmsensor@57, irq gpe6-6). */
@@ -100,7 +112,7 @@
  * LDO4 = HRM_3.3V_AP (Samsung dreamlte_eur_open_05..10). Its other rails
  * feed the display; wawa-ui only ever touches LDO2/LDO4 (Heart rate page). */
 &usi5 {
-	samsung,mode = <USI_MODE_I2C1>;
+	samsung,mode = <USI_MODE_I2C0_1>;	/* port 0: motor (DRV2624 boards), port 1: HRM S2DOS03 */
 	status = "okay";
 };
 
@@ -648,9 +660,21 @@
 		 * Which board this phone is, is unknown (build 1433: the sensor
 		 * did not answer the secure OS's SPI). */
 		sleep-gpios = <&gpe7 6 GPIO_ACTIVE_HIGH>;
+		/* pclk/sclk: USI00, switched by SET_CLK/DISABLE_SPI_CLOCK.
+		 * The rest are blocks the secure SPI driver itself touches when it
+		 * opens the bus (disassembly of its tlbin, 2026-12-16): TZPC13
+		 * (0x101d0000, makes USI00 secure), TZPC14, the chip id (OTP),
+		 * SYSREG_PERIC0 (USI mode) and GPIO_PERIC0 (pins). On stock they run
+		 * under hardware auto clock gating; mainline puts every gate in
+		 * manual mode, so they must be switched on or those accesses fault. */
 		clocks = <&cmu_peric0 CLK_GOUT_PERIC0_USI00_I_PCLK>,
-			 <&cmu_peric0 CLK_GOUT_PERIC0_USI00_I_SCLK_USI>;
-		clock-names = "pclk", "sclk";
+			 <&cmu_peric0 CLK_GOUT_PERIC0_USI00_I_SCLK_USI>,
+			 <&cmu_peris CLK_GOUT_PERIS_TZPC13_PCLK>,
+			 <&cmu_peris CLK_GOUT_PERIS_TZPC14_PCLK>,
+			 <&cmu_peris CLK_GOUT_PERIS_OTP_CON_TOP_PCLK>,
+			 <&cmu_peric0 CLK_GOUT_PERIC0_SYSREG_PERIC0_PCLK>,
+			 <&cmu_peric0 CLK_GOUT_PERIC0_GPIO_PERIC0_PCLK>;
+		clock-names = "pclk", "sclk", "tzpc13", "tzpc14", "otp", "sysreg", "gpio";
 		assigned-clocks = <&cmu_top CLK_MOUT_CMU_PERIC0_USI00>,
 				  <&cmu_top CLK_DOUT_CMU_PERIC0_USI00>,
 				  <&cmu_peric0 CLK_MOUT_PERIC0_USI00_USER>;
@@ -667,5 +691,33 @@
 	wawa-ion {
 		compatible = "wawaos,ion";
 		memory-region = <&wawa_ion_mem>;
+	};
+};
+
+/* Vibration motor (2026-12-17), see kernel/motor-dt-snippet.txt. DRV2624
+ * boards (revs 05/07) sit on hsi2c_15; on revs 08+ those pins are NC. */
+&hsi2c_15 {
+	status = "okay";
+};
+
+&pinctrl_peric0 {
+	pwm_tout1: pwm-tout1-pins {
+		samsung,pins = "gpd0-5";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
+		samsung,pin-drv = <0>;
+	};
+};
+
+&soc {
+	pwm: pwm@104c0000 {
+		compatible = "samsung,exynos4210-pwm";
+		reg = <0x104c0000 0x1000>;
+		samsung,pwm-outputs = <1>;
+		#pwm-cells = <3>;
+		clocks = <&cmu_peric0 CLK_GOUT_PERIC0_PWM_I_PCLK_S0>;
+		clock-names = "timers";
+		pinctrl-names = "default";
+		pinctrl-0 = <&pwm_tout1>;
 	};
 };

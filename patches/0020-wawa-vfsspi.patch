@@ -11,11 +11,11 @@ index 664f32295..27d58e11b 100644
  obj-$(CONFIG_ARCH_EXYNOS) += wawa-srpmb.o
 +obj-$(CONFIG_ARCH_EXYNOS) += wawa-vfsspi.o
 diff --git a/drivers/soc/samsung/wawa-vfsspi.c b/drivers/soc/samsung/wawa-vfsspi.c
-new file mode 100755
-index 000000000..fee7baeda
+new file mode 100644
+index 000000000..000000000
 --- /dev/null
 +++ b/drivers/soc/samsung/wawa-vfsspi.c
-@@ -0,0 +1,498 @@
+@@ -0,0 +1,588 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * wawa-vfsspi: /dev/vfsspi for the Galaxy S8's Synaptics fingerprint sensor
@@ -117,6 +117,13 @@ index 000000000..fee7baeda
 +	struct pinctrl_state *ps[2];
 +	int ps_cur;
 +	void __iomem *gpd1;
++	/* CMU_PERIC0 (0x10400000) and CMU_TOP (0x15a80000) for the USI00 clock
++	 * path, see wvfs_qch() */
++	void __iomem *peric0, *top;
++	/* 2026-12-16 read-only: USI00 mode register (SYSREG_PERIC0 + 0x1000,
++	 * stock usi.c skips it for the FP channel, CONFIG_SENSORS_FP_USI_NUMBER=0)
++	 * and the SPI controller itself (stock spi2 @ 0x10440000) */
++	void __iomem *usimode, *spi;
 +};
 +
 +static struct wvfs *g;
@@ -218,6 +225,55 @@ index 000000000..fee7baeda
 +		wvfs_gpd1_log(w, "after power off");
 +}
 +
++/* USI00's Q-channel (2026-12-16, from Samsung's universal8895 kernel):
++ * Samsung's clock driver lists GATE_USI00 ("fp-spi-pclk") with
++ * VCLK_QCH_DIS. At boot it calls cal_qch_init(USI00_QCH, 0), which writes
++ * QCH_CON_USI00 (CMU_PERIC0 + 0x3020) ENABLE=0 CLOCK_REQ=0; enabling
++ * fp-spi-pclk then sets CLOCK_REQ=1 (ra_req_enable_qch) and disabling it
++ * clears it. With ENABLE=0 the USI00 clock follows CLOCK_REQ, so without
++ * that write the controller can stay unclocked whatever the gates say.
++ * Mainline's clock driver never touches the QCH registers. We do the same
++ * as Samsung and log the registers before and after. */
++#define QCH_USI00 0x3020
++static void wvfs_cmu_log(struct wvfs *w, const char *when)
++{
++	if (!w->peric0 || !w->top)
++		return;
++	dev_info(w->dev, "USI00 clock regs %s: qch %08x (usi01 %08x) pclk-gate %08x sclk-gate %08x user-mux %08x | top mux %08x div %08x gate %08x\n",
++		 when, readl(w->peric0 + QCH_USI00), readl(w->peric0 + QCH_USI00 + 4),
++		 readl(w->peric0 + 0x2040), readl(w->peric0 + 0x2044), readl(w->peric0 + 0x140),
++		 readl(w->top + 0x10a8), readl(w->top + 0x18b0), readl(w->top + 0x20b4));
++}
++static void wvfs_qch(struct wvfs *w, bool on)
++{
++	u32 v;
++
++	if (!w->peric0)
++		return;
++	v = readl(w->peric0 + QCH_USI00);
++	v &= ~0x3u;                    /* ENABLE=0 (bit 0) */
++	if (on)
++		v |= 0x2u;             /* CLOCK_REQ=1 (bit 1) */
++	writel(v, w->peric0 + QCH_USI00);
++}
++
++/* Read-only. SPI regs only while its clocks are on (a gated block can hang
++ * the bus). If the controller is secure-only the read may fault, so the
++ * mode register is logged first, on its own line. */
++static void wvfs_spi_log(struct wvfs *w, const char *when)
++{
++	if (w->usimode)
++		dev_info(w->dev, "USI00 mode %s: usi00 %08x usi01 %08x (4 = SPI)\n", when,
++			 readl(w->usimode), readl(w->usimode + 4));
++	if (!w->spi || !w->clk_on)
++		return;
++	dev_info(w->dev, "SPI regs %s: reading\n", when);
++	dev_info(w->dev, "SPI regs %s: ch_cfg %08x clk_cfg %08x mode_cfg %08x cs %08x int_en %08x status %08x pkt %08x pending %08x swap %08x fb_clk %08x\n",
++		 when, readl(w->spi + 0x00), readl(w->spi + 0x04), readl(w->spi + 0x08), readl(w->spi + 0x0c),
++		 readl(w->spi + 0x10), readl(w->spi + 0x14), readl(w->spi + 0x20), readl(w->spi + 0x24),
++		 readl(w->spi + 0x28), readl(w->spi + 0x2c));
++}
++
 +static int wvfs_clk(struct wvfs *w, bool on)
 +{
 +	int r = 0;
@@ -229,10 +285,15 @@ index 000000000..fee7baeda
 +			if (r)
 +				clk_disable_unprepare(w->pclk);
 +		}
-+		if (!r)
++		if (!r) {
 +			w->clk_on = true;
++			wvfs_cmu_log(w, "before qch");
++			wvfs_qch(w, true);
++			wvfs_cmu_log(w, "after qch");
++		}
 +		dev_info(w->dev, "SPI clocks on (%d), USI00 clock %lu Hz\n", r, clk_get_rate(w->sclk));
 +	} else if (!on && w->clk_on) {
++		wvfs_qch(w, false);
 +		clk_disable_unprepare(w->sclk);
 +		clk_disable_unprepare(w->pclk);
 +		w->clk_on = false;
@@ -449,12 +510,41 @@ index 000000000..fee7baeda
 +	}
 +	w->gpd1 = devm_ioremap(dev, GPD1_PHYS, 0x10);
 +	wvfs_gpd1_log(w, "at probe");
++	w->peric0 = devm_ioremap(dev, 0x10400000, 0x4000);
++	w->top = devm_ioremap(dev, 0x15a80000, 0x3000);
++	wvfs_cmu_log(w, "at probe");
++	/* 2102 read 0x10421000 here and the phone stopped booting (secure-only
++	 * register, the read faults). Never map USI00 mode or the SPI controller. */
++	wvfs_qch(w, false);            /* like Samsung's cal_qch_init(USI00_QCH, 0) */
 +	w->drdy = devm_gpiod_get(dev, "drdy", GPIOD_IN);
 +	if (IS_ERR(w->drdy))
 +		return dev_err_probe(dev, PTR_ERR(w->drdy), "drdy gpio\n");
 +	w->pclk = devm_clk_get(dev, "pclk");
 +	if (IS_ERR(w->pclk))
 +		return dev_err_probe(dev, PTR_ERR(w->pclk), "pclk\n");
++	{	/* 2026-12-16: clocks of the blocks the secure SPI driver opens
++		 * (see the DT comment). Log the raw gate registers (CMU, read
++		 * only, same kind as the USI00 ones above) before and after. */
++		static const char *const sn[] = { "tzpc13", "tzpc14", "otp", "sysreg", "gpio" };
++		void __iomem *peris = devm_ioremap(dev, 0x10010000, 0x3000);
++		void __iomem *p0 = devm_ioremap(dev, 0x10400000, 0x3000);
++		int i;
++
++		for (i = 0; i < 2; i++) {
++			if (peris && p0)
++				dev_info(dev, "secure-side gates %s: tzpc13 %08x tzpc14 %08x otp %08x | peric0 sysreg %08x gpio %08x (bit 21 = on)\n",
++					 i ? "after enable" : "at probe",
++					 readl(peris + 0x207c), readl(peris + 0x2080), readl(peris + 0x2034),
++					 readl(p0 + 0x2034), readl(p0 + 0x2018));
++			if (i)
++				break;
++			for (int k = 0; k < ARRAY_SIZE(sn); k++) {
++				struct clk *c = devm_clk_get_optional_enabled(dev, sn[k]);
++				if (IS_ERR(c))
++					dev_info(dev, "clock %s: error %ld\n", sn[k], PTR_ERR(c));
++			}
++		}
++	}
 +	w->sclk = devm_clk_get(dev, "sclk");
 +	if (IS_ERR(w->sclk))
 +		return dev_err_probe(dev, PTR_ERR(w->sclk), "sclk\n");
