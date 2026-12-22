@@ -1,0 +1,109 @@
+diff --git a/drivers/usb/dwc3/core.c b/drivers/usb/dwc3/core.c
+index fd5c2cd36..f612b8302 100644
+--- a/drivers/usb/dwc3/core.c
++++ b/drivers/usb/dwc3/core.c
+@@ -162,9 +162,62 @@ void dwc3_set_prtcap(struct dwc3 *dwc, u32 mode, bool ignore_susphy)
+ }
+ EXPORT_SYMBOL_GPL(dwc3_set_prtcap);
+ 
++/*
++ * WawaOS (Galaxy S8, Exynos 8895, DWC3 2.80a), 2026-12-19.
++ *
++ * With "wawaos,samsung-role-switch" in the device tree the role is switched
++ * the way Samsung's kernel for this chip does it (drivers/usb/dwc3/otg.c,
++ * dwc3_otg_start_host / dwc3_otg_start_gadget):
++ *
++ *  - no GCTL.CORESOFTRESET. Samsung's driver never sets that bit; it resets
++ *    the device side with DCTL.CSFTRST only and lets xHCI reset the host
++ *    side. On the phone (build 1724 log) the bus setup read 22220001 before
++ *    the switch and 00000000 from the switch on, xHCI then never halted
++ *    ("Host halt failed, -110" after 25 s, about 0.8 ms per register read),
++ *    and back in device mode no endpoint matched the MTP descriptors
++ *    (functionfs bind -524);
++ *  - the PHY is put in host mode (D+/D- pull-downs, host tuning) before the
++ *    xHCI device is added, not after.
++ *
++ * wawa_dwc3_dump() prints the registers that tell how far the controller got.
++ */
++static void wawa_dwc3_dump(struct dwc3 *dwc, const char *why)
++{
++	void __iomem *x;
++	u32 cap, op;
++	u64 t0, t1;
++
++	dev_info(dwc->dev, "wawa %s: GCTL %08x GSTS %08x GSBUSCFG0 %08x GSBUSCFG1 %08x GUCTL %08x GUSB2PHYCFG %08x GUSB3PIPECTL %08x\n",
++		 why, dwc3_readl(dwc, DWC3_GCTL), dwc3_readl(dwc, DWC3_GSTS),
++		 dwc3_readl(dwc, DWC3_GSBUSCFG0), dwc3_readl(dwc, DWC3_GSBUSCFG1),
++		 dwc3_readl(dwc, DWC3_GUCTL), dwc3_readl(dwc, DWC3_GUSB2PHYCFG(0)),
++		 dwc3_readl(dwc, DWC3_GUSB3PIPECTL(0)));
++	dev_info(dwc->dev, "wawa %s: GTXFIFOSIZ0-3 %08x %08x %08x %08x GRXFIFOSIZ0 %08x DCFG %08x DCTL %08x DSTS %08x\n",
++		 why, dwc3_readl(dwc, DWC3_GTXFIFOSIZ(0)), dwc3_readl(dwc, DWC3_GTXFIFOSIZ(1)),
++		 dwc3_readl(dwc, DWC3_GTXFIFOSIZ(2)), dwc3_readl(dwc, DWC3_GTXFIFOSIZ(3)),
++		 dwc3_readl(dwc, DWC3_GRXFIFOSIZ(0)), dwc3_readl(dwc, DWC3_DCFG),
++		 dwc3_readl(dwc, DWC3_DCTL), dwc3_readl(dwc, DWC3_DSTS));
++	if (!dwc->xhci_resources[0].start)
++		return;
++	x = ioremap(dwc->xhci_resources[0].start, 0x1000);
++	if (!x)
++		return;
++	t0 = ktime_get_ns();
++	cap = readl(x);
++	t1 = ktime_get_ns();
++	op = cap & 0xff;
++	if (op < 0x20 || op > 0x80)
++		op = 0x20;
++	dev_info(dwc->dev, "wawa %s: xHCI CAPLENGTH/VERSION %08x (one read took %llu ns) HCSPARAMS1 %08x USBCMD %08x USBSTS %08x PORTSC1 %08x PORTSC2 %08x\n",
++		 why, cap, t1 - t0, readl(x + 0x04), readl(x + op), readl(x + op + 0x04),
++		 readl(x + op + 0x400), readl(x + op + 0x410));
++	iounmap(x);
++}
++
+ static void __dwc3_set_mode(struct work_struct *work)
+ {
+ 	struct dwc3 *dwc = work_to_dwc(work);
++	bool wawa = device_property_read_bool(dwc->dev, "wawaos,samsung-role-switch");
+ 	unsigned long flags;
+ 	int ret;
+ 	u32 reg;
+@@ -209,11 +262,16 @@ static void __dwc3_set_mode(struct work_struct *work)
+ 		break;
+ 	}
+ 
++	if (wawa)
++		wawa_dwc3_dump(dwc, desired_dr_role == DWC3_GCTL_PRTCAP_HOST ?
++			       "role -> host, before" : "role -> device, before");
++
+ 	/*
+ 	 * When current_dr_role is not set, there's no role switching.
+ 	 * Only perform GCTL.CoreSoftReset when there's DRD role switching.
++	 * WawaOS: never on the Exynos 8895, see wawa_dwc3_dump().
+ 	 */
+-	if (dwc->current_dr_role && ((DWC3_IP_IS(DWC3) ||
++	if (!wawa && dwc->current_dr_role && ((DWC3_IP_IS(DWC3) ||
+ 			DWC3_VER_IS_PRIOR(DWC31, 190A)) &&
+ 			desired_dr_role != DWC3_GCTL_PRTCAP_OTG)) {
+ 		reg = dwc3_readl(dwc, DWC3_GCTL);
+@@ -241,7 +299,14 @@ static void __dwc3_set_mode(struct work_struct *work)
+ 
+ 	switch (desired_dr_role) {
+ 	case DWC3_GCTL_PRTCAP_HOST:
++		if (wawa) {
++			for (i = 0; i < dwc->num_usb2_ports; i++)
++				phy_set_mode(dwc->usb2_generic_phy[i], PHY_MODE_USB_HOST);
++			wawa_dwc3_dump(dwc, "host, before xHCI");
++		}
+ 		ret = dwc3_host_init(dwc);
++		if (wawa)
++			wawa_dwc3_dump(dwc, "host, after xHCI start");
+ 		if (ret) {
+ 			dev_err(dwc->dev, "failed to initialize host\n");
+ 		} else {
+@@ -273,6 +338,8 @@ static void __dwc3_set_mode(struct work_struct *work)
+ 		ret = dwc3_gadget_init(dwc);
+ 		if (ret)
+ 			dev_err(dwc->dev, "failed to initialize peripheral\n");
++		if (wawa)
++			wawa_dwc3_dump(dwc, "device, after gadget init");
+ 		break;
+ 	case DWC3_GCTL_PRTCAP_OTG:
+ 		dwc3_otg_init(dwc);

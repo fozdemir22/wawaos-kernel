@@ -2,12 +2,13 @@ diff --git a/drivers/firmware/samsung/exynos-acpm.c b/drivers/firmware/samsung/e
 index faab9bd33..cbcf5f449 100644
 --- a/drivers/firmware/samsung/exynos-acpm.c
 +++ b/drivers/firmware/samsung/exynos-acpm.c
-@@ -726,6 +726,8 @@ static ssize_t wawa_pmic_show(struct device *dev, struct device_attribute *attr,
+@@ -726,6 +726,9 @@ static ssize_t wawa_pmic_show(struct device *dev, struct device_attribute *attr,
  	struct acpm_info *acpm = dev_get_drvdata(dev);
  	static const struct { u8 type, reg; const char *name; } regs[] = {
  		{ WAWA_S2MPS17_PMIC, 0x00, "PMIC_ID" },
 +		{ WAWA_S2MPS17_PMIC, 0x42, "L6CTRL (USB HS 3.3V)" },
 +		{ WAWA_S2MPS17_PMIC, 0x47, "L10CTRL (USB SS 0.85V)" },
++		{ WAWA_S2MPS17_PMIC, 0x62, "L37CTRL (DP 1.8V)" },
  		{ WAWA_S2MPS17_PMIC, 0x5B, "L30CTRL" },
  		{ WAWA_S2MPS17_PMIC, 0x5C, "L31CTRL" },
  		{ WAWA_S2MPS17_PMIC, 0x5D, "L32CTRL (codec 1.8V)" },
@@ -25,7 +26,7 @@ new file mode 100755
 index 000000000..21e850d2c
 --- /dev/null
 +++ b/drivers/soc/samsung/wawa-usbphy.c
-@@ -0,0 +1,517 @@
+@@ -0,0 +1,588 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * WawaOS: Exynos 8895 USB 3.0 DRD PHY (Samsung "USBCON" combo PHY), as a
@@ -152,6 +153,7 @@ index 000000000..21e850d2c
 +	u32 hw_version;
 +	bool version_read;
 +	int inits, powered;
++	int host;			/* 1 = host mode (USB DAC, OTG), set by dwc3 via phy_set_mode */
 +};
 +
 +static u32 wr(struct wusb *u, void __iomem *base, u32 off, u32 val, const char *name)
@@ -313,7 +315,13 @@ index 000000000..21e850d2c
 +
 +	lp = readl(b + LINKPORT);
 +	lp |= LP_OVCR_U3_SEL | LP_OVCR_U2_SEL;		/* use_io_for_ovc = false */
-+	lp &= ~LP_HOST_U3_PORT_DISABLE;
++	/* USB 3 host port off (2026-12-19): WawaOS drives only the USB 2 side
++	 * of the combo PHY (no PIPE clock), and with the USB 3 port enabled the
++	 * xHCI reset never finished (log: "new USB bus registered", then
++	 * nothing; no root hub, dwc3 stuck ~15 s). Samsung sets this same bit
++	 * whenever the USB 3 lanes are not used by USB (exynos_cal
++	 * usb3phy_..._dp: host_u3_port_disable -> 1). Device mode ignores it. */
++	lp |= LP_HOST_U3_PORT_DISABLE;
 +	wr(u, b, LINKPORT, lp, "LINKPORT");
 +}
 +
@@ -385,6 +393,66 @@ index 000000000..21e850d2c
 +	wr(u, b, PHYRESUME, r, "PHYRESUME");
 +}
 +
++/*
++ * Host mode (OTG: USB DAC, stick, keyboard). Samsung's driver, when the CCIC
++ * reports a USB device on the port (phy_state >= OTG_STATE_A_IDLE):
++ *  - samsung_exynos_cal_usb3phy_config_host_mode(): D+/D- 15k pull-downs on,
++ *    VBUSVLDEXTSEL / VBUSVLDEXT off (PHYUTMI);
++ *  - exynos_usbdrd_set_hstune(HOST) + tune_host(): FLADJ 0x20 + xHCI version
++ *    control, HS tune tx_vref 1, tx_rise 1, tx_res 3, pre_emp_plus 0,
++ *    tx_pre_emp 0, tx_hsxv 3, tx_fsls 3, rx_sqrx 3, otg 3, compdis 7.
++ * Back to device mode: undo the pull-downs, VBUS ext on, device tune again.
++ */
++static void wusb_apply_mode(struct wusb *u)
++{
++	void __iomem *b = u->base;
++	u32 r;
++
++	if (!u->version_read)
++		return;			/* not initialised yet: wusb_init() applies it */
++	r = readl(b + PHYUTMI);
++	if (u->host) {
++		r |= UTMI_DMPULLDOWN | UTMI_DPPULLDOWN;
++		r &= ~(UTMI_VBUSVLDEXTSEL | UTMI_VBUSVLDEXT);
++	} else {
++		r &= ~(UTMI_DMPULLDOWN | UTMI_DPPULLDOWN);
++		r |= UTMI_VBUSVLDEXTSEL | UTMI_VBUSVLDEXT;
++	}
++	wr(u, b, PHYUTMI, r, u->host ? "PHYUTMI host" : "PHYUTMI dev");
++	if (!u->host) {
++		wusb_tune_dev(u);
++		return;
++	}
++	r = readl(b + LINKSYSTEM);
++	r &= ~LS_FLADJ_MASK;
++	r |= LS_FLADJ(0x20) | LS_XHCI_VERSION_CTRL;
++	wr(u, b, LINKSYSTEM, r, "LINKSYSTEM");
++	r = readl(b + PHYPARAM0);
++	r &= ~((0xf << 22) | (0x3 << 20) | (0x3 << 18) | BIT(17) | (0x3 << 15) |
++	       (0x3 << 13) | (0xf << 9) | (0x7 << 6) | (0x7 << 3) | 0x7);
++	r |= (0x1 << 22) | (1 << 20) | (3 << 18) | (0 << 15) | (3 << 13) |
++	     (3 << 9) | (3 << 6) | (3 << 3) | 7;
++	wr(u, b, PHYPARAM0, r, "PHYPARAM0 host");
++}
++
++static int wusb_set_mode(struct phy *phy, enum phy_mode mode, int submode)
++{
++	struct wusb *u = phy_get_drvdata(phy);
++	int host = mode == PHY_MODE_USB_HOST || mode == PHY_MODE_USB_HOST_HS ||
++		   mode == PHY_MODE_USB_HOST_FS || mode == PHY_MODE_USB_HOST_LS;
++
++	if (mode != PHY_MODE_USB_DEVICE && !host && mode != PHY_MODE_USB_OTG)
++		return 0;
++	mutex_lock(&u->lock);
++	dev_info(u->dev, "mode -> %s (was %s)\n", host ? "HOST" : "device", u->host ? "host" : "device");
++	if (host != u->host) {
++		u->host = host;
++		wusb_apply_mode(u);
++	}
++	mutex_unlock(&u->lock);
++	return 0;
++}
++
 +static int wusb_power_on(struct phy *phy)
 +{
 +	struct wusb *u = phy_get_drvdata(phy);
@@ -428,6 +496,8 @@ index 000000000..21e850d2c
 +	wusb_log_clocks(u, "init");
 +	wusb_cal_enable(u);
 +	wusb_tune_dev(u);
++	if (u->host)
++		wusb_apply_mode(u);
 +	mutex_unlock(&u->lock);
 +	return 0;
 +}
@@ -448,6 +518,7 @@ index 000000000..21e850d2c
 +	.exit		= wusb_exit,
 +	.power_on	= wusb_power_on,
 +	.power_off	= wusb_power_off,
++	.set_mode	= wusb_set_mode,
 +	.owner		= THIS_MODULE,
 +};
 +
@@ -463,6 +534,7 @@ index 000000000..21e850d2c
 +	};
 +	int n = 0, i;
 +
++	n += sysfs_emit_at(buf, n, "mode %s\n", u->host ? "host" : "device");
 +	n += sysfs_emit_at(buf, n, "phy inits %d, %s, version word 0x%08x, PMU 0x704 = 0x%08x\n",
 +			   u->inits, u->powered ? "powered" : "isolated", readl(u->raw), readl(u->pmu));
 +	for (i = 0; i < ARRAY_SIZE(r); i++)

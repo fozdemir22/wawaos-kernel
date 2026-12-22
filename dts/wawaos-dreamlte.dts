@@ -511,7 +511,16 @@
 		clock-names = "bus_early", "ref", "suspend";
 		phys = <&wawa_usbphy>;
 		phy-names = "usb2-phy";
-		dr_mode = "peripheral";
+		/* USB DAC / OTG (2026-12-19): dual role. wawa-ui (mtp_linux.c) reads
+		 * the USB-C chip and writes /sys/class/usb_role/.../role: "host"
+		 * when a DAC or OTG adapter is plugged in (Rd on CC), "device" for
+		 * a PC. Starts as device (MTP), as before. */
+		dr_mode = "otg";
+		usb-role-switch;
+		role-switch-default-mode = "peripheral";
+		/* switch roles like Samsung's kernel: no GCTL core soft reset, PHY in
+		 * host mode before xHCI starts (patch 0024, 2026-12-19) */
+		wawaos,samsung-role-switch;
 		maximum-speed = "high-speed";
 		/* Samsung's dwc3_phy_setup() clears both (GUSB2PHYCFG) */
 		snps,dis_u2_susphy_quirk;

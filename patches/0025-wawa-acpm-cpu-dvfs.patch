@@ -1,0 +1,636 @@
+--- a/drivers/firmware/samsung/exynos-acpm.c	2026-12-19 20:14:43.675916283 +0100
++++ b/drivers/firmware/samsung/exynos-acpm.c	2026-12-19 20:29:07.568522200 +0100
+@@ -10,6 +10,7 @@
+ #include <linux/bitops.h>
+ #include <linux/cleanup.h>
+ #include <linux/container_of.h>
++#include <linux/cpufreq.h>
+ #include <linux/delay.h>
+ #include <linux/device.h>
+ #include <linux/find.h>
+@@ -26,6 +27,9 @@
+ #include <linux/of_address.h>
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_qos.h>
++#include <linux/reboot.h>
++#include <crypto/sha2.h>
+ #include <linux/mfd/syscon.h>
+ #include <linux/regmap.h>
+ #include <linux/slab.h>
+@@ -175,6 +179,7 @@
+ struct acpm_info {
+ 	struct acpm_shmem __iomem *shmem;
+ 	void __iomem *sram_base;
++	size_t sram_size;	/* WawaOS: for bounds checks in wawa_dvfs */
+ 	struct acpm_chan *chans;
+ 	struct device *dev;
+ 	struct acpm_handle handle;
+@@ -906,6 +911,581 @@
+ }
+ static DEVICE_ATTR_RW(wawa_hrm_i2c_power);
+ 
++/*
++ * WawaOS (2026-12-19): READ-ONLY look at the firmware's speed control (DVFS).
++ * Samsung's kernel (drivers/soc/samsung/acpm/acpm.c plugins_init) attaches the
++ * firmware's "dvfs" plug-in at every boot before it asks for CPU speeds; ours
++ * never did. This file shows, without changing anything:
++ *  - the firmware's plug-in table (struct plugin, fw_header/common.h),
++ *  - its frequency/voltage map (cal-if/fvmap.h) for every domain, with all
++ *    levels of the two CPU domains (2 = big cpu4-7, 3 = little cpu0-3),
++ *  - what FREQ_GET answers for the CPU domains,
++ *  - the S2MPS17 outputs BUCK1..3 (vdd_mif, vdd_cpucl0, vdd_cpucl1).
++ */
++struct wawa_plugin {
++	u32 id, base_addr, acpm_ops, plugin_ops, extern_func_mask, period, multiplier;
++	u8 is_attached; u8 pad[3];
++	u32 size;
++	u8 stay_attached; u8 pad2[3];
++	u32 fw_name;
++};
++struct wawa_fvmap_header {
++	u8 dvfs_type, num_of_lv, num_of_members, num_of_pll, num_of_mux, num_of_div;
++	u16 gearratio;
++	u8 init_lv, num_of_gate, reserved[2];
++	u16 block_addr[3];
++	u16 o_members, o_ratevolt, o_tables;
++};
++#define WAWA_FVMAP_FALLBACK	0x9400	/* seen on this phone (0007 g3d notes) */
++static ssize_t wawa_dvfs_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct acpm_info *acpm = dev_get_drvdata(dev);
++	static const struct { u8 reg; const char *name; } bucks[] = {
++		{ 0x19, "B1CTRL" }, { 0x1A, "B1OUT vdd_mif" }, { 0x1B, "B2CTRL" }, { 0x1C, "B2OUT vdd_cpucl0 (big)" },
++		{ 0x1D, "B3CTRL" }, { 0x1E, "B3OUT vdd_cpucl1 (little)" },
++	};
++	void __iomem *sram;
++	size_t sz, fv = 0;
++	u32 poff, np;
++	int n = 0;
++
++	if (!acpm)
++		return sysfs_emit(buf, "no acpm\n");
++	sram = acpm->sram_base;
++	sz = acpm->sram_size;
++	poff = readl(&acpm->shmem->reserved[0]);	/* acpm_framework.plugins */
++	np = readl(&acpm->shmem->reserved[1]);		/* .num_plugins */
++	n += sysfs_emit_at(buf, n, "plugins at 0x%x, %u\n", poff, np);
++	for (u32 i = 0; i < np && i < 12 && poff + (i + 1) * sizeof(struct wawa_plugin) <= sz; i++) {
++		struct wawa_plugin pl;
++		char name[24] = "";
++
++		memcpy_fromio(&pl, sram + poff + i * sizeof(pl), sizeof(pl));
++		if (pl.fw_name && pl.fw_name + sizeof(name) <= sz) {
++			memcpy_fromio(name, sram + pl.fw_name, sizeof(name) - 1);
++			for (int k = 0; k < sizeof(name) - 1 && name[k]; k++)
++				if (name[k] < 0x20 || name[k] > 0x7e)
++					name[k] = '?';
++		}
++		n += sysfs_emit_at(buf, n, " plugin %u: id %u base 0x%x size 0x%x attached %u stay_attached %u fw_name 0x%x '%s'\n",
++				   i, pl.id, pl.base_addr, pl.size, pl.is_attached, pl.stay_attached, pl.fw_name, name);
++		if (strstr(name, "dvfs") && pl.base_addr)
++			fv = (pl.base_addr & ~1u) + pl.size;
++	}
++	if (!fv || fv + 10 * sizeof(struct wawa_fvmap_header) > sz) {
++		n += sysfs_emit_at(buf, n, "fvmap: not found from the plug-in table (0x%zx), using 0x%x\n", fv, WAWA_FVMAP_FALLBACK);
++		fv = WAWA_FVMAP_FALLBACK;
++	}
++	n += sysfs_emit_at(buf, n, "fvmap at 0x%zx\n", fv);
++	for (int i = 0; i < 10 && fv + (i + 1) * sizeof(struct wawa_fvmap_header) <= sz; i++) {
++		struct wawa_fvmap_header h;
++
++		memcpy_fromio(&h, sram + fv + i * sizeof(h), sizeof(h));
++		n += sysfs_emit_at(buf, n, " domain %d: type %u levels %u init_lv %u plls %u muxes %u divs %u members@0x%x ratevolt@0x%x\n",
++				   i, h.dvfs_type, h.num_of_lv, h.init_lv, h.num_of_pll, h.num_of_mux, h.num_of_div, h.o_members, h.o_ratevolt);
++		if (i != 2 && i != 3)
++			continue;
++		for (int j = 0; j < h.num_of_lv && j < 20 && fv + h.o_ratevolt + (j + 1) * 8 <= sz; j++)
++			n += sysfs_emit_at(buf, n, "   %u kHz %u uV\n", readl(sram + fv + h.o_ratevolt + j * 8),
++					   readl(sram + fv + h.o_ratevolt + j * 8 + 4));
++		for (int j = 0; j < h.num_of_pll && j < 2 && fv + h.o_members + (j + 1) * 2 <= sz; j++) {
++			u16 po = readw(sram + fv + h.o_members + j * 2);
++			u32 lv;
++
++			if (fv + po + 8 > sz)
++				break;
++			lv = readw(sram + fv + po + 6);
++			n += sysfs_emit_at(buf, n, "   pll %d: addr 0x%08x lock@0x%x levels %u pms:", j, readl(sram + fv + po),
++					   readw(sram + fv + po + 4), lv);
++			for (u32 k = 0; k < lv && k < 20 && fv + po + 8 + (k + 1) * 4 <= sz; k++)
++				n += sysfs_emit_at(buf, n, " %06x", readl(sram + fv + po + 8 + k * 4));
++			n += sysfs_emit_at(buf, n, "\n");
++		}
++	}
++	for (int id = 2; id <= 3; id++)
++		n += sysfs_emit_at(buf, n, "FREQ_GET ch 0 id %d: %lu kHz\n", id,
++				   acpm_dvfs_get_rate(&acpm->handle, 0, id) / 1000);
++	for (int i = 0; i < ARRAY_SIZE(bucks); i++) {
++		u8 v = 0;
++		int ret = acpm_pmic_read_reg(&acpm->handle, WAWA_ACPM_PMIC_CHAN, WAWA_S2MPS17_PMIC, bucks[i].reg, 0, &v);
++
++		n += sysfs_emit_at(buf, n, "reg 0x%02x %-26s = 0x%02x (ret %d)%s", bucks[i].reg, bucks[i].name, v, ret, i & 1 ? "" : "\n");
++		if (i & 1)
++			n += sysfs_emit_at(buf, n, " = %u uV if 300 mV + 6.25 mV steps\n", 300000 + v * 6250);
++	}
++	return n;
++}
++static DEVICE_ATTR_RO(wawa_dvfs);
++
++/*
++ * WawaOS CPU speed control, step by step (approved by the device owner
++ * 2026-12-19: Samsung's own mechanism and Samsung's S8 ranges only).
++ * Write to wawa_dvfs_ctl:
++ *  "attach"          what Samsung's plugins_init() does at every boot (the
++ *                    phone's table, read 2026-12-19: plug-in 2 = boot-time
++ *                    part, attached 1 / stay_attached 0; plug-in 3 = same
++ *                    base 0x3800 and size 0x5c00, attached 0 / stay_attached 1,
++ *                    fw_name "exynos8895_acpm_dvfs.fw"):
++ *                     1. detach the boot-time part: {1 << 24 (DP_D) | id << 26}
++ *                        on the framework channel (acpm-ipc-channel 4),
++ *                     2. copy exynos8895_acpm_dvfs.fw to the plug-in's base in
++ *                        APM SRAM (Samsung: firmware_load(), a plain memcpy),
++ *                     3. attach it: {1 << 25 (DP_A) | id << 26}.
++ *                    The firmware piece is Samsung's, built into the stock
++ *                    kernel. WawaOS does not ship it: user space writes the
++ *                    copy taken from the phone's own stock firmware to
++ *                    wawa_dvfs_fw first, and it is only used if it is exactly
++ *                    the piece of G950FXXUCDZE9 (size and SHA-256 below).
++ *                    Loading it was approved by the device owner 2026-12-19.
++ *                    Everything is in the power controller's RAM: a restart
++ *                    puts the boot loader's state back.
++ *  "rate <2|3> <kHz>" Samsung's exynos_acpm_set_rate(): FREQ_REQ {id, kHz, 0, 0}
++ *                    on channel 0 (clock-controller node). The firmware picks
++ *                    the voltage from its own table. Only the levels Samsung's
++ *                    cpufreq uses on the S8 (stock boot log: big 741..2314 MHz,
++ *                    little 455..1690 MHz) and only once the plug-in is
++ *                    attached. A level above the boot loader's is taken back
++ *                    to the boot level after 10 s unless asked again (there is
++ *                    no temperature governor yet).
++ * Nothing here writes a power chip register.
++ */
++#define WAWA_ACPM_FW_CHAN	4
++#define WAWA_ACPM_DVFS_CHAN	0
++#define WAWA_DP_A		BIT(25)
++#define WAWA_DP_D		BIT(24)
++#define WAWA_DVFS_FW_SIZE	0x5c00
++static const u8 wawa_dvfs_fw_sha[SHA256_DIGEST_SIZE] = {
++	0xa2, 0x72, 0x83, 0x05, 0x13, 0x37, 0x8d, 0xc2, 0xfc, 0x5b, 0xfa, 0x23, 0xa3, 0xd0, 0x8d, 0xbf,
++	0xf3, 0x8f, 0xff, 0xdf, 0x47, 0xb5, 0xb6, 0xc3, 0xde, 0x57, 0x2c, 0xd4, 0xd0, 0xee, 0xa7, 0xe2,
++};
++static u8 *wawa_dvfs_fw;
++static size_t wawa_dvfs_fw_len;
++#define WAWA_PLUGIN_ID_SHIFT	26
++static const u32 wawa_big_khz[] = { 741000, 858000, 962000, 1066000, 1170000, 1261000, 1469000,
++				    1703000, 1807000, 1937000, 2002000, 2158000, 2314000 };
++static const u32 wawa_little_khz[] = { 455000, 598000, 715000, 832000, 949000, 1053000, 1248000, 1456000, 1690000 };
++static const u32 wawa_boot_khz[2] = { 1066000, 1053000 };	/* domain 2, domain 3 */
++static struct acpm_info *wawa_dvfs_acpm;
++static struct delayed_work wawa_dvfs_back[2];
++static u32 wawa_dvfs_last[2];
++static int wawa_dvfs_last_ret[2];
++static DEFINE_MUTEX(wawa_dvfs_lock);
++static bool wawa_dvfs_manual;
++
++static int wawa_dvfs_plugin(struct acpm_info *acpm, struct wawa_plugin *out)
++{
++	u32 poff = readl(&acpm->shmem->reserved[0]), np = readl(&acpm->shmem->reserved[1]);
++
++	for (u32 i = 0; i < np && i < 12 && poff + (i + 1) * sizeof(*out) <= acpm->sram_size; i++) {
++		char name[24] = "";
++
++		memcpy_fromio(out, acpm->sram_base + poff + i * sizeof(*out), sizeof(*out));
++		if (!out->fw_name || out->fw_name + sizeof(name) > acpm->sram_size)
++			continue;
++		memcpy_fromio(name, acpm->sram_base + out->fw_name, sizeof(name) - 1);
++		if (strstr(name, "dvfs"))
++			return 0;
++	}
++	return -ENOENT;
++}
++
++/* the attached boot-time plug-in that sits where the dvfs plug-in goes (Samsung detaches it first) */
++static int wawa_dvfs_boot_plugin(struct acpm_info *acpm, const struct wawa_plugin *dvfs, struct wawa_plugin *out)
++{
++	u32 poff = readl(&acpm->shmem->reserved[0]), np = readl(&acpm->shmem->reserved[1]);
++
++	for (u32 i = 0; i < np && i < 12 && poff + (i + 1) * sizeof(*out) <= acpm->sram_size; i++) {
++		memcpy_fromio(out, acpm->sram_base + poff + i * sizeof(*out), sizeof(*out));
++		if (out->id != dvfs->id && out->base_addr == dvfs->base_addr && out->is_attached && !out->stay_attached)
++			return 0;
++	}
++	return -ENOENT;
++}
++
++static int wawa_dvfs_dp(struct acpm_info *acpm, u32 what, u32 id)
++{
++	struct acpm_xfer xfer = {0};
++	u32 cmd[4] = { what | (id << WAWA_PLUGIN_ID_SHIFT), 0, 0, 0 };
++	int ret;
++
++	acpm_set_xfer(&xfer, cmd, ARRAY_SIZE(cmd), WAWA_ACPM_FW_CHAN, true);
++	ret = acpm_do_xfer(&acpm->handle, &xfer);
++	dev_info(acpm->dev, "wawa dvfs: %s plug-in %u: ret %d, answer %08x %08x %08x %08x\n",
++		 what == WAWA_DP_A ? "attach" : "detach", id, ret, cmd[0], cmd[1], cmd[2], cmd[3]);
++	return ret;
++}
++
++static ssize_t wawa_dvfs_fw_write(struct file *f, struct kobject *kobj, const struct bin_attribute *a,
++				  char *buf, loff_t off, size_t count)
++{
++	guard(mutex)(&wawa_dvfs_lock);
++	if (off < 0 || off + count > WAWA_DVFS_FW_SIZE)
++		return -EFBIG;
++	if (!wawa_dvfs_fw) {
++		wawa_dvfs_fw = kzalloc(WAWA_DVFS_FW_SIZE, GFP_KERNEL);
++		if (!wawa_dvfs_fw)
++			return -ENOMEM;
++	}
++	if (!off)
++		wawa_dvfs_fw_len = 0;
++	memcpy(wawa_dvfs_fw + off, buf, count);
++	if (off + count > wawa_dvfs_fw_len)
++		wawa_dvfs_fw_len = off + count;
++	return count;
++}
++static const struct bin_attribute bin_attr_wawa_dvfs_fw = __BIN_ATTR(wawa_dvfs_fw, 0200, NULL, wawa_dvfs_fw_write, WAWA_DVFS_FW_SIZE);
++
++static int wawa_dvfs_send_rate(struct acpm_info *acpm, int dom, u32 khz, bool quiet)
++{
++	struct acpm_xfer xfer = {0};
++	u32 cmd[4] = { dom, khz, 0 /* FREQ_REQ */, 0 };
++	int ret;
++
++	acpm_set_xfer(&xfer, cmd, ARRAY_SIZE(cmd), WAWA_ACPM_DVFS_CHAN, true);
++	ret = acpm_do_xfer(&acpm->handle, &xfer);
++	wawa_dvfs_last[dom - 2] = khz;
++	wawa_dvfs_last_ret[dom - 2] = ret;
++	if (!quiet || ret)
++		dev_info(acpm->dev, "wawa dvfs: domain %d FREQ_REQ %u kHz: ret %d, answer %08x %u %u %u\n",
++			 dom, khz, ret, cmd[0], cmd[1], cmd[2], cmd[3]);
++	return ret;
++}
++
++static void wawa_dvfs_back_fn(struct work_struct *w)
++{
++	int i = to_delayed_work(w) - wawa_dvfs_back;
++
++	guard(mutex)(&wawa_dvfs_lock);
++	if (wawa_dvfs_acpm && wawa_dvfs_last[i] > wawa_boot_khz[i])
++		wawa_dvfs_send_rate(wawa_dvfs_acpm, i + 2, wawa_boot_khz[i], false);
++}
++
++
++/*
++ * The automatic part (2026-12-19, after the manual steps passed on the phone:
++ * every level of Samsung's S8 range was reached, the supplies followed the
++ * firmware's own table exactly, the GPU was left alone).
++ *
++ * A plain cpufreq driver, registered once the firmware's speed control has
++ * been switched on ("attach" below). Two policies: the Mongoose M2 cores
++ * (firmware domain 2) and the Cortex-A53 cores (domain 3). A new speed is one
++ * FREQ_REQ message; the firmware sets PLL and supply in the right order.
++ * Only Samsung's S8 levels (wawa_big_khz / wawa_little_khz), never the
++ * table's higher ones.
++ *
++ * Temperature cap: the CPU sensor Samsung's boot code reads (TMU at
++ * 0x10080000, sensor 0, exynos-earlytmu.c; read only). Samsung's zone for
++ * these cores starts slowing them at 83 C ("mngs-alert1", passive):
++ *   83 C and more   one level down every 250 ms (not below the boot speed)
++ *   105 C and more  the boot speed
++ *   under 76 C      one level up every second
++ *   no reading      never above 1703 / 1456 MHz
++ * Before a restart or power-off both go back to the boot speed, like
++ * Samsung's driver does, so the boot loader finds what it left.
++ */
++#define WAWA_TMU_CPU		0x10080000
++#define WAWA_CF_BLIND_BIG	1703000
++#define WAWA_CF_BLIND_LITTLE	1456000
++static struct cpufreq_frequency_table wawa_cf_tab[2][16];
++static int wawa_cf_n[2], wawa_cf_floor[2], wawa_cf_blind[2], wawa_cf_cap[2];
++static struct freq_qos_request wawa_cf_qos[2];
++static bool wawa_cf_qos_on[2], wawa_cf_up, wawa_cf_frozen;
++static DEFINE_MUTEX(wawa_cf_lock);
++static void __iomem *wawa_cf_tmu;
++static int wawa_cf_temp = -1;
++static u32 wawa_cf_sent[2];
++static struct delayed_work wawa_cf_thermal;
++static struct work_struct wawa_cf_reg;
++
++static int wawa_cf_read_temp(void)
++{
++	u32 trim, code, e1, e2;
++	int t;
++
++	if (!wawa_cf_tmu || !(readl(wawa_cf_tmu + 0x20) & 1))	/* TMU_CONTROL: sensing on */
++		return -1;
++	trim = readl(wawa_cf_tmu);
++	code = readl(wawa_cf_tmu + 0x40) & 0x1ff;
++	e1 = trim & 0x1ff;
++	e2 = (trim >> 9) & 0x1ff;
++	if (!code)
++		return -1;
++	if (!e1)
++		e1 = 55;			/* Samsung tmu_efuse_value */
++	if (((trim >> 23) & 1) && e2 > e1)	/* two-point trimming */
++		t = (int)(code - e1) * (85 - 25) / (int)(e2 - e1) + 25;
++	else
++		t = (int)code - (int)e1 + 25;
++	return t < 1 || t > 140 ? -1 : t;
++}
++
++static int wawa_cf_dom(unsigned int cpu)
++{
++	struct device_node *np = of_cpu_device_node_get(cpu);
++	bool big = np && of_device_is_compatible(np, "samsung,mongoose-m2");
++
++	of_node_put(np);
++	return big ? 0 : 1;
++}
++
++static void wawa_cf_thermal_fn(struct work_struct *w)
++{
++	static unsigned int tick;
++	int t = wawa_cf_read_temp();
++
++	mutex_lock(&wawa_cf_lock);
++	wawa_cf_temp = t;
++	for (int d = 0; d < 2; d++) {
++		int cap = wawa_cf_cap[d];
++
++		if (t < 0)
++			cap = min(cap, wawa_cf_blind[d]);
++		else if (t >= 105)
++			cap = wawa_cf_floor[d];
++		else if (t >= 83)
++			cap = max(cap - 1, wawa_cf_floor[d]);
++		else if (t < 76 && !(tick % 4))
++			cap = min(cap + 1, wawa_cf_n[d] - 1);
++		if (cap != wawa_cf_cap[d]) {
++			wawa_cf_cap[d] = cap;
++			if (wawa_cf_qos_on[d])
++				freq_qos_update_request(&wawa_cf_qos[d], wawa_cf_tab[d][cap].frequency);
++		}
++	}
++	tick++;
++	mutex_unlock(&wawa_cf_lock);
++	schedule_delayed_work(&wawa_cf_thermal, HZ / 4);
++}
++
++static int wawa_cf_init(struct cpufreq_policy *policy)
++{
++	int d = wawa_cf_dom(policy->cpu), cpu;
++
++	for_each_possible_cpu(cpu)
++		if (wawa_cf_dom(cpu) == d)
++			cpumask_set_cpu(cpu, policy->cpus);
++	policy->freq_table = wawa_cf_tab[d];
++	policy->cpuinfo.transition_latency = 300 * NSEC_PER_USEC;
++	policy->transition_delay_us = 20000;	/* at most 50 requests a second to the firmware */
++	policy->dvfs_possible_from_any_cpu = true;
++	policy->suspend_freq = wawa_boot_khz[d];
++	policy->driver_data = (void *)(long)d;
++	mutex_lock(&wawa_cf_lock);
++	wawa_cf_qos_on[d] = freq_qos_add_request(&policy->constraints, &wawa_cf_qos[d], FREQ_QOS_MAX,
++						 wawa_cf_tab[d][wawa_cf_cap[d]].frequency) >= 0;
++	mutex_unlock(&wawa_cf_lock);
++	return 0;
++}
++
++static void wawa_cf_exit(struct cpufreq_policy *policy)
++{
++	int d = (long)policy->driver_data;
++
++	mutex_lock(&wawa_cf_lock);
++	if (wawa_cf_qos_on[d])
++		freq_qos_remove_request(&wawa_cf_qos[d]);
++	wawa_cf_qos_on[d] = false;
++	mutex_unlock(&wawa_cf_lock);
++}
++
++static int wawa_cf_target(struct cpufreq_policy *policy, unsigned int index)
++{
++	int d = (long)policy->driver_data, ret;
++	u32 khz = policy->freq_table[index].frequency;
++
++	guard(mutex)(&wawa_dvfs_lock);
++	if (wawa_cf_frozen || !wawa_dvfs_acpm)
++		return -EBUSY;
++	ret = wawa_dvfs_send_rate(wawa_dvfs_acpm, d + 2, khz, true);
++	if (!ret)
++		wawa_cf_sent[d]++;
++	return ret;
++}
++
++static unsigned int wawa_cf_get(unsigned int cpu)
++{
++	int d = wawa_cf_dom(cpu);
++
++	return wawa_dvfs_last[d] ? wawa_dvfs_last[d] : wawa_boot_khz[d];
++}
++
++static struct cpufreq_driver wawa_cf_driver = {
++	.name		= "wawa-acpm",
++	.flags		= CPUFREQ_NEED_INITIAL_FREQ_CHECK,
++	.init		= wawa_cf_init,
++	.exit		= wawa_cf_exit,
++	.verify		= cpufreq_generic_frequency_table_verify,
++	.target_index	= wawa_cf_target,
++	.get		= wawa_cf_get,
++	.suspend	= cpufreq_generic_suspend,
++};
++
++/* restart or power-off: the boot speed and supply back, and nothing after that */
++static int wawa_cf_reboot(struct notifier_block *nb, unsigned long action, void *data)
++{
++	guard(mutex)(&wawa_dvfs_lock);
++	wawa_cf_frozen = true;
++	for (int d = 0; d < 2 && wawa_dvfs_acpm; d++)
++		if (wawa_dvfs_last[d] && wawa_dvfs_last[d] != wawa_boot_khz[d])
++			wawa_dvfs_send_rate(wawa_dvfs_acpm, d + 2, wawa_boot_khz[d], false);
++	return NOTIFY_DONE;
++}
++static struct notifier_block wawa_cf_reboot_nb = { .notifier_call = wawa_cf_reboot, .priority = INT_MIN };
++
++static void wawa_cf_reg_fn(struct work_struct *w)
++{
++	static const u32 blind[2] = { WAWA_CF_BLIND_BIG, WAWA_CF_BLIND_LITTLE };
++	int ret;
++
++	if (wawa_cf_up || !wawa_dvfs_acpm)
++		return;
++	for (int d = 0; d < 2; d++) {
++		const u32 *tab = d ? wawa_little_khz : wawa_big_khz;
++		int n = d ? ARRAY_SIZE(wawa_little_khz) : ARRAY_SIZE(wawa_big_khz);
++
++		for (int i = 0; i < n; i++) {
++			wawa_cf_tab[d][i].frequency = tab[i];
++			if (tab[i] == wawa_boot_khz[d])
++				wawa_cf_floor[d] = i;
++			if (tab[i] == blind[d])
++				wawa_cf_blind[d] = i;
++		}
++		wawa_cf_tab[d][n].frequency = CPUFREQ_TABLE_END;
++		wawa_cf_n[d] = n;
++		wawa_cf_cap[d] = wawa_cf_blind[d];	/* starts here, climbs while the chip is cool */
++	}
++	cancel_delayed_work_sync(&wawa_dvfs_back[0]);
++	cancel_delayed_work_sync(&wawa_dvfs_back[1]);
++	register_reboot_notifier(&wawa_cf_reboot_nb);
++	ret = cpufreq_register_driver(&wawa_cf_driver);
++	dev_info(wawa_dvfs_acpm->dev, "wawa dvfs: cpufreq driver: %d, CPU sensor %d C\n", ret, wawa_cf_read_temp());
++	if (ret) {
++		unregister_reboot_notifier(&wawa_cf_reboot_nb);
++		return;
++	}
++	wawa_cf_up = true;
++	schedule_delayed_work(&wawa_cf_thermal, HZ / 4);
++}
++
++static ssize_t wawa_dvfs_ctl_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct acpm_info *acpm = dev_get_drvdata(dev);
++	struct wawa_plugin pl = {0};
++	int ret = acpm ? wawa_dvfs_plugin(acpm, &pl) : -ENODEV;
++
++	int n;
++
++	n = sysfs_emit(buf, "dvfs plug-in: %d id %u attached %u stay_attached %u; big last %u kHz (ret %d), little last %u kHz (ret %d)\n",
++		       ret, pl.id, pl.is_attached, pl.stay_attached, wawa_dvfs_last[0], wawa_dvfs_last_ret[0],
++		       wawa_dvfs_last[1], wawa_dvfs_last_ret[1]);
++	n += sysfs_emit_at(buf, n, "automatic: %d, CPU sensor %d C (now %d C), cap big %u kHz little %u kHz, requests sent %u %u\n",
++			   wawa_cf_up, wawa_cf_temp, wawa_cf_read_temp(),
++			   wawa_cf_up ? wawa_cf_tab[0][wawa_cf_cap[0]].frequency : 0,
++			   wawa_cf_up ? wawa_cf_tab[1][wawa_cf_cap[1]].frequency : 0, wawa_cf_sent[0], wawa_cf_sent[1]);
++	if (wawa_cf_tmu)
++		n += sysfs_emit_at(buf, n, "CPU TMU: control %08x status %08x trim %08x %08x %08x %08x %08x %08x temp %08x %08x %08x\n",
++				   readl(wawa_cf_tmu + 0x20), readl(wawa_cf_tmu + 0x28), readl(wawa_cf_tmu),
++				   readl(wawa_cf_tmu + 0x4), readl(wawa_cf_tmu + 0x8), readl(wawa_cf_tmu + 0xc),
++				   readl(wawa_cf_tmu + 0x10), readl(wawa_cf_tmu + 0x14), readl(wawa_cf_tmu + 0x40),
++				   readl(wawa_cf_tmu + 0x44), readl(wawa_cf_tmu + 0x48));
++	return n;
++}
++
++static ssize_t wawa_dvfs_ctl_store(struct device *dev, struct device_attribute *attr,
++				   const char *buf, size_t count)
++{
++	struct acpm_info *acpm = dev_get_drvdata(dev);
++	struct wawa_plugin pl;
++	unsigned int dom, khz;
++	const u32 *tab;
++	int ret, n, ok = 0;
++
++	if (!acpm)
++		return -ENODEV;
++	guard(mutex)(&wawa_dvfs_lock);
++	ret = wawa_dvfs_plugin(acpm, &pl);
++	if (ret) {
++		dev_err(dev, "wawa dvfs: no dvfs plug-in in the firmware's table, nothing sent\n");
++		return ret;
++	}
++	if (sysfs_streq(buf, "manual")) {	/* before "attach": no automatic part, for single steps */
++		wawa_dvfs_manual = true;
++		return count;
++	}
++	if (sysfs_streq(buf, "attach")) {
++		struct wawa_plugin boot;
++		u8 sha[SHA256_DIGEST_SIZE];
++		u32 base = pl.base_addr & ~1u;
++
++		if (pl.is_attached) {
++			dev_info(dev, "wawa dvfs: plug-in %u is already attached\n", pl.id);
++			wawa_dvfs_acpm = acpm;
++			schedule_work(&wawa_cf_reg);
++			return count;
++		}
++		if (!pl.stay_attached || pl.id > 7 || pl.size != WAWA_DVFS_FW_SIZE || !base ||
++		    base + pl.size > acpm->sram_size) {
++			dev_err(dev, "wawa dvfs: plug-in %u attached %u stay_attached %u base 0x%x size 0x%x: not what was found on 2026-12-19, nothing sent\n",
++				pl.id, pl.is_attached, pl.stay_attached, pl.base_addr, pl.size);
++			return -EPERM;
++		}
++		if (!wawa_dvfs_fw || wawa_dvfs_fw_len != WAWA_DVFS_FW_SIZE) {
++			dev_err(dev, "wawa dvfs: no firmware piece given (%zu bytes), nothing sent\n", wawa_dvfs_fw_len);
++			return -ENODATA;
++		}
++		sha256(wawa_dvfs_fw, WAWA_DVFS_FW_SIZE, sha);
++		if (memcmp(sha, wawa_dvfs_fw_sha, sizeof(sha))) {
++			dev_err(dev, "wawa dvfs: the firmware piece is not Samsung's G950FXXUCDZE9 one (%*phN), nothing sent\n", 8, sha);
++			return -EBADMSG;
++		}
++		if (!wawa_dvfs_boot_plugin(acpm, &pl, &boot)) {
++			ret = wawa_dvfs_dp(acpm, WAWA_DP_D, boot.id);
++			if (ret) {
++				dev_err(dev, "wawa dvfs: the boot-time plug-in %u did not detach, stopping here\n", boot.id);
++				return ret;
++			}
++			if (!wawa_dvfs_boot_plugin(acpm, &pl, &boot)) {
++				dev_err(dev, "wawa dvfs: plug-in %u still says attached, stopping here\n", boot.id);
++				return -EBUSY;
++			}
++		} else {
++			dev_info(dev, "wawa dvfs: no attached boot-time plug-in at 0x%x\n", base);
++		}
++		memcpy_toio(acpm->sram_base + base, wawa_dvfs_fw, WAWA_DVFS_FW_SIZE);
++		dev_info(dev, "wawa dvfs: firmware piece copied to SRAM 0x%x (0x%x bytes)\n", base, WAWA_DVFS_FW_SIZE);
++		ret = wawa_dvfs_dp(acpm, WAWA_DP_A, pl.id);
++		wawa_dvfs_plugin(acpm, &pl);
++		dev_info(dev, "wawa dvfs: plug-in %u now attached %u\n", pl.id, pl.is_attached);
++		if (!ret && pl.is_attached && !wawa_dvfs_manual) {
++			wawa_dvfs_acpm = acpm;
++			schedule_work(&wawa_cf_reg);
++		}
++		return ret ? ret : count;
++	}
++	if (sscanf(buf, "rate %u %u", &dom, &khz) != 2 || (dom != 2 && dom != 3))
++		return -EINVAL;
++	tab = dom == 2 ? wawa_big_khz : wawa_little_khz;
++	n = dom == 2 ? ARRAY_SIZE(wawa_big_khz) : ARRAY_SIZE(wawa_little_khz);
++	for (int i = 0; i < n; i++)
++		ok |= tab[i] == khz;
++	if (!ok) {
++		dev_err(dev, "wawa dvfs: %u kHz is not one of Samsung's S8 levels for domain %u, nothing sent\n", khz, dom);
++		return -EINVAL;
++	}
++	if (!pl.is_attached) {
++		dev_err(dev, "wawa dvfs: the dvfs plug-in is not attached, nothing sent\n");
++		return -EPERM;
++	}
++	if (wawa_cf_up)
++		return -EBUSY;		/* the automatic part owns the speeds now */
++	wawa_dvfs_acpm = acpm;
++	ret = wawa_dvfs_send_rate(acpm, dom, khz, false);
++	if (khz > wawa_boot_khz[dom - 2])
++		mod_delayed_work(system_wq, &wawa_dvfs_back[dom - 2], 10 * HZ);
++	return ret ? ret : count;
++}
++static DEVICE_ATTR_RW(wawa_dvfs_ctl);
++
+ static int acpm_probe(struct platform_device *pdev)
+ {
+ 	const struct acpm_match_data *match_data;
+@@ -930,6 +1510,7 @@
+ 
+ 	size = resource_size(&res);
+ 	acpm->sram_base = devm_ioremap(dev, res.start, size);
++	acpm->sram_size = size;
+ 	if (!acpm->sram_base)
+ 		return dev_err_probe(dev, -ENOMEM,
+ 				     "Failed to ioremap shared memory.\n");
+@@ -951,6 +1532,17 @@
+ 	platform_set_drvdata(pdev, acpm);
+ 
+ 	if (!match_data->acpm_clk_dev_name) {
++		INIT_DELAYED_WORK(&wawa_dvfs_back[0], wawa_dvfs_back_fn);
++		INIT_DELAYED_WORK(&wawa_dvfs_back[1], wawa_dvfs_back_fn);
++		INIT_DEFERRABLE_WORK(&wawa_cf_thermal, wawa_cf_thermal_fn);
++		INIT_WORK(&wawa_cf_reg, wawa_cf_reg_fn);
++		wawa_cf_tmu = ioremap(WAWA_TMU_CPU, 0x100);
++		if (sysfs_create_bin_file(&dev->kobj, &bin_attr_wawa_dvfs_fw))
++			dev_warn(dev, "wawa_dvfs_fw attribute failed\n");
++		if (device_create_file(dev, &dev_attr_wawa_dvfs_ctl))
++			dev_warn(dev, "wawa_dvfs_ctl attribute failed\n");
++		if (device_create_file(dev, &dev_attr_wawa_dvfs))
++			dev_warn(dev, "wawa_dvfs attribute failed\n");
+ 		ret = device_create_file(dev, &dev_attr_wawa_pmic);
+ 		if (ret)
+ 			dev_warn(dev, "wawa_pmic attribute: %d\n", ret);
